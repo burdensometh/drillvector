@@ -1,0 +1,5 @@
+{"timestamp_ms":1800000000000,"service":"checkout","unit":"checkout-z0-0","request":"old-001","latency_ms":18.5,"status":200,"metric":"latency_ms"}
+{"timestamp_ms":1800000001000,"service":"payment","unit":"payment-z0-0","request":"old-002","latency_ms":27.0,"status":200,"metric":"latency_ms"}
+{"timestamp_ms":1800000002000,"service":"payment","unit":"payment-z1-0","request":"old-003","latency_ms":66.0,"status":503,"metric":"latency_ms"}
+{"timestamp_ms":1800000003000,"service":"checkout","unit":"checkout-z1-0","request":"old-004","latency_ms":21.2,"status":200,"metric":"latency_ms"}
+

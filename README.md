@@ -1,0 +1,36 @@
+# DrillVector
+
+DrillVector is a local SRE experiment service for measuring the effect of a controlled perturbation while separating existing control-cohort movement. It freezes a weighted service topology, deterministically assigns local units to treatment and control strata, records immutable request and fault evidence, and produces a difference-in-differences interval with a replay receipt.
+
+The included checkout scenario is entirely local and synthetic. It never injects traffic or failures into an external host.
+
+## Product flows
+
+1. Build a weighted service topology and freeze its content-addressed revision.
+2. Create a time-bounded plan, stratify local units, and schedule one or more local perturbations.
+3. Record request evidence in the checksummed v2 journal; duplicate source positions return the first receipt and conflicting content is rejected.
+4. Analyze a frozen evidence generation against pre/post windows, exclude contaminated units, and replay the exact plan/topology/evidence tuple.
+
+## Quick start
+
+```sh
+go test ./...
+go run ./cmd/drillvector demo -out var/demo-report.json
+go run ./cmd/drillvector import-v1 -in samples/checkout-v1.jsonl -out var/imported.v2.jsonl
+go run ./cmd/drillvector verify -journal var/imported.v2.jsonl
+go run ./cmd/drillvector serve -addr 127.0.0.1:8097 -evidence var/evidence.v2.jsonl
+```
+
+The HTTP service exposes topology and plan reads, plan state transitions, evidence append/snapshot, and analysis. Its bootstrap plan starts one minute after the process so an operator can explicitly start it.
+
+## Frozen contracts
+
+- Windows are half-open `[start,end)` nanosecond intervals.
+- A topology revision is the SHA-256 of its canonical services, dependencies, and creation time.
+- A plan revision pins one topology revision and immutable assignments.
+- Evidence identity is `(source,sequence)` plus a content digest; a retry cannot advance generation.
+- An attribution result pins plan revision, topology revision, and evidence generation.
+- v1 import is deterministic and retains the original status as an attribute.
+
+Author-only probes, task candidates, fault variants, and acceptance material live outside this production directory.
+
