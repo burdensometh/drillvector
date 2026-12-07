@@ -14,6 +14,7 @@ import (
 
 	"drillvector/internal/api"
 	"drillvector/internal/attribution"
+	"drillvector/internal/baseline"
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
@@ -38,6 +39,8 @@ func main() {
 		err = importV1(os.Args[2:])
 	case "verify":
 		err = verify(os.Args[2:])
+	case "baseline-correct":
+		err = baselineCorrect(os.Args[2:])
 	default:
 		usage()
 		err = fmt.Errorf("unknown command %q", os.Args[1])
@@ -47,7 +50,9 @@ func main() {
 		os.Exit(1)
 	}
 }
-func usage() { fmt.Fprintln(os.Stderr, "usage: drillvector <demo|serve|import-v1|verify> [flags]") }
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: drillvector <demo|serve|import-v1|verify|baseline-correct> [flags]")
+}
 
 func demo(args []string) error {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
@@ -119,7 +124,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	server := api.NewServer(catalog, plans, store, replay.NewLedger())
+	server := api.NewServer(catalog, plans, store, replay.NewLedger(), baseline.NewLedger())
 	httpServer := &http.Server{Addr: *addr, Handler: server.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	log.Printf("DrillVector listening on %s", *addr)
 	return httpServer.ListenAndServe()
@@ -173,3 +178,104 @@ func verify(args []string) error {
 }
 
 var _ io.Reader
+
+// baselineCorrect runs the local checkout drill and decomposes its result
+// against a frozen unperturbed baseline service. It prints a correctable
+// correction, an uncorrectable case (an under-covered reference), and the
+// append-only revision chain that new baseline evidence opens.
+func baselineCorrect(args []string) error {
+	fs := flag.NewFlagSet("baseline-correct", flag.ContinueOnError)
+	out := fs.String("out", "", "optional JSON output path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	start := int64(1_800_000_000) * scenario.Second
+	sc, err := scenario.BuildCheckout(start)
+	if err != nil {
+		return err
+	}
+	store := observe.NewMemory()
+	sim := scheduler.Simulator{Graph: sc.Graph, Plan: sc.Plan, Store: store, Config: scheduler.Config{Tick: scenario.Second, Ticks: 120, Seed: 99, Profiles: sc.Profiles, RetryFailures: true, MaxAttempts: 2}}
+	if _, err := sim.Run(); err != nil {
+		return err
+	}
+	pre := model.Window{Start: start, End: start + 60*scenario.Second}
+	post := model.Window{Start: start + 60*scenario.Second, End: start + 120*scenario.Second}
+	engine := attribution.Engine{Graph: sc.Graph}
+	opts := attribution.Options{PreWindow: pre, PostWindow: post, Confidence: .95, BootstrapIterations: 1000, Seed: 44, ExcludeOverlap: true, DeduplicateRetries: true, MinimumPerCohort: 2}
+	attr, err := engine.Analyze(sc.Plan, store.Snapshot(), opts)
+	if err != nil {
+		return err
+	}
+	// checkout hosts experiment units but no perturbation targets it, so it
+	// remains an unperturbed reference for the payment drill.
+	goodRef, err := baseline.NewReference("checkout-baseline", sc.Graph.Revision(), "checkout", sc.Plan.Metric, pre, post, 2)
+	if err != nil {
+		return err
+	}
+	corrector := &baseline.Corrector{Graph: sc.Graph, Reference: goodRef}
+	first, err := corrector.Correct(sc.Plan, store.Snapshot(), attr.Digest, attr.Excluded, model.NowUnixNano())
+	if err != nil {
+		return err
+	}
+	// New baseline evidence arrives later: it can only open a new revision.
+	// The high sequence number cannot collide with simulator-owned positions.
+	extra := model.Evidence{ID: "baseline-late-1", Source: "sim-checkout", Sequence: 1 << 40, ObservedAt: post.End - scenario.Second, EventTime: post.End - scenario.Second, Kind: model.RequestEvidence, ServiceID: "checkout", UnitID: "checkout-z0-0", LogicalRequest: "baseline-late-1", Attempt: 1, Metric: sc.Plan.Metric, Value: sc.Profiles["checkout"].BaseLatencyMS + 4, Success: true}
+	if _, err := store.Append(extra); err != nil {
+		return err
+	}
+	revised, err := corrector.Correct(sc.Plan, store.Snapshot(), attr.Digest, attr.Excluded, model.NowUnixNano())
+	if err != nil {
+		return err
+	}
+	ledger := baseline.NewLedger()
+	rec1, err := ledger.Append(first)
+	if err != nil {
+		return err
+	}
+	rec2, err := ledger.Append(revised)
+	if err != nil {
+		return err
+	}
+	// Replaying the same frozen inputs must return the existing revision.
+	replay1, err := ledger.Append(first)
+	if err != nil {
+		return err
+	}
+	if err := ledger.VerifyReplay(corrector, sc.Plan, store.SnapshotAt, goodRef); err != nil {
+		return err
+	}
+	// A reference service with no journal coverage is structurally
+	// uncorrectable: the experiment cohorts have full data, but the baseline
+	// has none, so no other window or service may be substituted for it.
+	gapRef, err := baseline.NewReference("edge-baseline", sc.Graph.Revision(), "edge", sc.Plan.Metric, pre, post, 2)
+	if err != nil {
+		return err
+	}
+	gapped, err := (&baseline.Corrector{Graph: sc.Graph, Reference: gapRef}).Correct(sc.Plan, store.Snapshot(), attr.Digest, attr.Excluded, model.NowUnixNano())
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"topology_revision":   sc.Graph.Revision(),
+		"reference":           goodRef,
+		"first_revision":      rec1,
+		"revised_revision":    rec2,
+		"idempotent_revision": replay1,
+		"chains":              ledger.Chains(),
+		"uncorrectable":       gapped,
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	if *out != "" {
+		if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(*out, raw, 0o644)
+	}
+	_, err = os.Stdout.Write(raw)
+	return err
+}

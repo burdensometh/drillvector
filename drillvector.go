@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"drillvector/internal/attribution"
+	"drillvector/internal/baseline"
 	"drillvector/internal/clock"
 	"drillvector/internal/contamination"
 	"drillvector/internal/intervals"
@@ -36,6 +37,12 @@ type Bucket = model.Bucket
 type Interval = model.Interval
 type Attribution = model.Attribution
 type ReplayReceipt = model.ReplayReceipt
+
+type BaselineReference = baseline.Reference
+type CorrectionBucket = baseline.CorrectionBucket
+type CorrectionReport = baseline.CorrectionReport
+type CorrectionRecord = baseline.Record
+type CorrectionLedger = baseline.Ledger
 
 type Unit = planner.Unit
 type Draft = planner.Draft
@@ -177,3 +184,39 @@ func DifferenceInDifferences(treatmentPre, treatmentPost, controlPre, controlPos
 }
 func CanonicalDigest(v any) (string, error)       { return model.CanonicalDigest(v) }
 func NormalizeMetric(name string) (string, error) { return model.NormalizeMetric(name) }
+
+const (
+	BaselineCorrectable   = baseline.StatusCorrectable
+	BaselineUncorrectable = baseline.StatusUncorrectable
+
+	BaselineReasonPerturbed                = baseline.ReasonBaselinePerturbed
+	BaselineReasonCoverage                 = baseline.ReasonBaselineCoverage
+	BaselineReasonInsufficientObservations = baseline.ReasonInsufficientObservations
+)
+
+func NewBaselineReference(id, topologyRevision, serviceID, metric string, pre, post Window, minimumSamples int) (BaselineReference, error) {
+	return baseline.NewReference(id, topologyRevision, serviceID, metric, pre, post, minimumSamples)
+}
+func NewCorrectionLedger() *CorrectionLedger { return baseline.NewLedger() }
+
+// CorrectAgainstBaseline decomposes a frozen evidence generation into common
+// drift (measured by the unperturbed reference service) and per-bucket residual
+// changes. Uncorrectable buckets carry an explicit reason and never borrow
+// evidence from another service or window.
+func CorrectAgainstBaseline(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, ref BaselineReference, attributionDigest string, excluded map[string]string, createdAt int64) (CorrectionReport, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return CorrectionReport{}, err
+	}
+	return (&baseline.Corrector{Graph: g, Reference: ref}).Correct(plan, evidence, attributionDigest, excluded, createdAt)
+}
+
+// RecomputeBaselineCorrection reruns a stored correction revision and fails
+// unless its buckets and exclusion reasons reproduce bit for bit.
+func RecomputeBaselineCorrection(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, ref BaselineReference, stored CorrectionRecord) (CorrectionReport, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return CorrectionReport{}, err
+	}
+	return baseline.Recompute(&baseline.Corrector{Graph: g, Reference: ref}, plan, evidence, stored)
+}
