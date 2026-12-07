@@ -182,33 +182,6 @@ func ActivePerturbations(p model.Plan, t int64) []model.Perturbation {
 	return out
 }
 
-func OverlapGroups(p model.Plan) [][]string {
-	var groups [][]string
-	seen := map[string]bool{}
-	for i, a := range p.Perturbations {
-		if seen[a.ID] {
-			continue
-		}
-		group := []string{a.ID}
-		for j, b := range p.Perturbations {
-			if i == j || seen[b.ID] {
-				continue
-			}
-			if a.Start < b.End && b.Start < a.End {
-				group = append(group, b.ID)
-			}
-		}
-		if len(group) > 1 {
-			sort.Strings(group)
-			groups = append(groups, group)
-			for _, id := range group {
-				seen[id] = true
-			}
-		}
-	}
-	return groups
-}
-
 type Repository struct {
 	mu      sync.RWMutex
 	plans   map[string][]model.Plan

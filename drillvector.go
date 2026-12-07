@@ -48,6 +48,8 @@ type ClockVersion = clock.Version
 type Exposure = contamination.Exposure
 type ContaminationDecision = contamination.Decision
 type ContaminationPolicy = contamination.Policy
+type OverlapSegment = planner.OverlapSegment
+type OverlapGroup = planner.OverlapGroup
 type Covariate = matching.Covariate
 type MatchPair = matching.Pair
 type MatchWeights = matching.Weights
@@ -102,6 +104,13 @@ func BuildPlan(d Draft, snapshot TopologySnapshot, createdAt int64) (Plan, error
 }
 func ValidatePlanBalance(p Plan) error    { return planner.ValidateBalance(p) }
 func PlanOverlapGroups(p Plan) [][]string { return planner.OverlapGroups(p) }
+func PlanOverlapSegments(p Plan) []OverlapSegment {
+	return planner.OverlapSegments(p)
+}
+func PlanOverlapWindows(p Plan) []Window { return planner.OverlapWindows(p) }
+func PlanOverlapGroupDetails(p Plan) []OverlapGroup {
+	return planner.OverlapGroupDetails(p)
+}
 
 type EvidenceStore struct{ store *observe.Store }
 

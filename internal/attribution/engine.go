@@ -146,29 +146,76 @@ func (e *Engine) Analyze(plan model.Plan, snapshot model.EvidenceSnapshot, opts 
 
 func (e *Engine) contaminatedUnits(plan model.Plan, snapshot model.EvidenceSnapshot) map[string]bool {
 	out := map[string]bool{}
+	// Evidence rows that already attribute one request to several
+	// perturbations (comma-separated ids) are direct overlap records.
 	for _, ev := range snapshot.Events {
-		if ev.PerturbationID == "" {
+		if ev.UnitID == "" || ev.PerturbationID == "" {
 			continue
 		}
-		parts := strings.Split(ev.PerturbationID, ",")
-		if len(parts) > 1 {
+		if len(splitPerturbationIDs(ev.PerturbationID)) > 1 {
 			out[ev.UnitID] = true
 		}
 	}
-	groups := planner.OverlapGroups(plan)
-	if len(groups) == 0 {
+	// Overlap grouping is transitive (a chained A-B-C schedule is one group),
+	// but exclusion is anchored to the exact half-open segments where at least
+	// two perturbations are simultaneously active. The chain therefore exposes
+	// only A∩B and B∩C; a unit observed in a solo segment or at a touching
+	// boundary never hits a real overlap.
+	segments := planner.OverlapSegments(plan)
+	if len(segments) == 0 {
 		return out
 	}
 	for _, ev := range snapshot.Events {
-		for _, g := range groups {
-			for _, id := range g {
-				if ev.PerturbationID == id {
-					out[ev.UnitID] = true
-				}
+		if ev.UnitID == "" || out[ev.UnitID] {
+			continue
+		}
+		tags := perturbationTagSet(ev.PerturbationID)
+		for _, seg := range segments {
+			if !seg.Window.Contains(ev.EventTime) {
+				continue
+			}
+			// A row without perturbation attribution still proves the unit was
+			// observed inside a real overlap segment; an attributed row must
+			// name a perturbation that is active in that exact segment.
+			if len(tags) == 0 || segmentHasTag(seg.IDs, tags) {
+				out[ev.UnitID] = true
+				break
 			}
 		}
 	}
 	return out
+}
+
+// splitPerturbationIDs parses the comma-separated perturbation attribution
+// carried by an evidence row.
+func splitPerturbationIDs(raw string) []string {
+	parts := strings.Split(raw, ",")
+	ids := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if id := strings.TrimSpace(part); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func perturbationTagSet(raw string) map[string]bool {
+	ids := splitPerturbationIDs(raw)
+	tags := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		tags[id] = true
+	}
+	return tags
+}
+
+func segmentHasTag(segmentIDs []string, tags map[string]bool) bool {
+	for _, id := range segmentIDs {
+		if tags[id] {
+			return true
+		}
+	}
+	return false
 }
 func sum(v []float64) float64 {
 	s := 0.0
