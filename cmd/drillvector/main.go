@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"drillvector/internal/api"
@@ -17,6 +18,7 @@ import (
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
+	"drillvector/internal/processor"
 	"drillvector/internal/replay"
 	"drillvector/internal/scenario"
 	"drillvector/internal/scheduler"
@@ -100,6 +102,7 @@ func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:8097", "listen address")
 	evidence := fs.String("evidence", "var/evidence.v2.jsonl", "evidence journal")
+	receipts := fs.String("receipts", "", "processor receipt journal (default: alongside evidence)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -119,9 +122,18 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	receiptPath := *receipts
+	if receiptPath == "" {
+		receiptPath = strings.TrimSuffix(*evidence, ".jsonl") + ".receipts.v1.jsonl"
+	}
+	proc, err := processor.OpenFile(receiptPath, store, nil)
+	if err != nil {
+		return err
+	}
 	server := api.NewServer(catalog, plans, store, replay.NewLedger())
+	server.Processor = proc
 	httpServer := &http.Server{Addr: *addr, Handler: server.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
-	log.Printf("DrillVector listening on %s", *addr)
+	log.Printf("DrillVector listening on %s (receipts=%s)", *addr, receiptPath)
 	return httpServer.ListenAndServe()
 }
 

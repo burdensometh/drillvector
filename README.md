@@ -9,7 +9,10 @@ The included checkout scenario is entirely local and synthetic. It never injects
 1. Build a weighted service topology and freeze its content-addressed revision.
 2. Create a time-bounded plan, stratify local units, and schedule one or more local perturbations.
 3. Record request evidence in the checksummed v2 journal; duplicate source positions return the first receipt and conflicting content is rejected.
-4. Analyze a frozen evidence generation against pre/post windows, exclude contaminated units, and replay the exact plan/topology/evidence tuple.
+4. Run the local processor, which commits the logical request, concrete attempt, observed service result and perturbation identity as one durable receipt (`internal/processor`, journal `receipts.v1.jsonl`). Resending the same attempt returns the first evidence generation; the same attempt key with changed content conflicts; the next legitimate retry is an independent attempt. Reopening reconciles committed receipts back into the evidence store, so an interruption between the evidence write and the receipt commit never loses an observed service effect and duplicate resends never advance the source watermark or attribution counts.
+5. Analyze a frozen evidence generation against pre/post windows, exclude contaminated units, and replay the exact plan/topology/evidence tuple.
+
+The HTTP service exposes the processor at `POST /v1/processor/attempts` (201 first commit, 200 duplicate replay, 409 content conflict) and `GET /v1/processor/receipts`; `drillvector serve` opens the receipt journal next to the evidence journal by default.
 
 ## Quick start
 
@@ -29,6 +32,7 @@ The HTTP service exposes topology and plan reads, plan state transitions, eviden
 - A topology revision is the SHA-256 of its canonical services, dependencies, and creation time.
 - A plan revision pins one topology revision and immutable assignments.
 - Evidence identity is `(source,sequence)` plus a content digest; a retry cannot advance generation.
+- A processor receipt binds `(logical_request, attempt)` to the service result and perturbation id and is the single commit unit for an attempt; its attempt key is idempotent with content conflict, and the per-source watermark advances only on the first commit.
 - An attribution result pins plan revision, topology revision, and evidence generation.
 - v1 import is deterministic and retains the original status as an attribute.
 

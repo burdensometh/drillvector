@@ -229,6 +229,43 @@ func sortEvidence(events []model.Evidence) {
 func (s *Store) Generation() int64 { s.mu.RLock(); defer s.mu.RUnlock(); return s.generation }
 func (s *Store) Count() int        { s.mu.RLock(); defer s.mu.RUnlock(); return len(s.events) }
 
+// Get returns the evidence row with the given ID.
+func (s *Store) Get(id string) (model.Evidence, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	i, ok := s.byID[id]
+	if !ok {
+		return model.Evidence{}, false
+	}
+	return s.events[i], true
+}
+
+// Watermark returns the highest Sequence committed for a source.
+func (s *Store) Watermark(source string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var wm uint64
+	for _, e := range s.events {
+		if e.Source == source && e.Sequence > wm {
+			wm = e.Sequence
+		}
+	}
+	return wm
+}
+
+// Watermarks returns the highest Sequence for every source.
+func (s *Store) Watermarks() map[string]uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := map[string]uint64{}
+	for _, e := range s.events {
+		if e.Sequence > out[e.Source] {
+			out[e.Source] = e.Sequence
+		}
+	}
+	return out
+}
+
 func (s *Store) ByWindow(w model.Window) []model.Evidence {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -15,6 +15,7 @@ import (
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
+	"drillvector/internal/processor"
 	"drillvector/internal/replay"
 	"drillvector/internal/topology"
 )
@@ -24,8 +25,10 @@ type Server struct {
 	Plans    *planner.Repository
 	Evidence *observe.Store
 	Replays  *replay.Ledger
-	Logger   *slog.Logger
-	MaxBody  int64
+	// Processor optionally commits local request attempts as durable receipts.
+	Processor *processor.Processor
+	Logger    *slog.Logger
+	MaxBody   int64
 }
 
 func NewServer(c *topology.Catalog, p *planner.Repository, e *observe.Store, r *replay.Ledger) *Server {
@@ -42,6 +45,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/plans/{id}/seal", s.sealPlan)
 	m.HandleFunc("POST /v1/evidence", s.appendEvidence)
 	m.HandleFunc("GET /v1/evidence/snapshot", s.snapshot)
+	m.HandleFunc("POST /v1/processor/attempts", s.submitProcessor)
+	m.HandleFunc("GET /v1/processor/receipts", s.listProcessorReceipts)
 	m.HandleFunc("POST /v1/plans/{id}/analyze", s.analyze)
 	return recoverMiddleware(s.Logger, m)
 }
@@ -118,6 +123,39 @@ func (s *Server) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) submitProcessor(w http.ResponseWriter, r *http.Request) {
+	if s.Processor == nil {
+		problem(w, http.StatusServiceUnavailable, "processor is not configured")
+		return
+	}
+	var cmd processor.Command
+	if err := decodeJSON(w, r, s.MaxBody, &cmd); err != nil {
+		return
+	}
+	receipt, err := s.Processor.Submit(r.Context(), cmd)
+	if err != nil {
+		if processor.IsConflict(err) {
+			problem(w, http.StatusConflict, err.Error())
+			return
+		}
+		problem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if receipt.Duplicate {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, receipt)
+}
+
+func (s *Server) listProcessorReceipts(w http.ResponseWriter, r *http.Request) {
+	if s.Processor == nil {
+		problem(w, http.StatusServiceUnavailable, "processor is not configured")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"receipts": s.Processor.Receipts()})
 }
 
 type analyzeRequest struct {

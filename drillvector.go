@@ -11,10 +11,12 @@ import (
 	"drillvector/internal/clock"
 	"drillvector/internal/contamination"
 	"drillvector/internal/intervals"
+	"drillvector/internal/localnet"
 	"drillvector/internal/matching"
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
+	"drillvector/internal/processor"
 	"drillvector/internal/stats"
 	"drillvector/internal/topology"
 )
@@ -51,6 +53,28 @@ type ContaminationPolicy = contamination.Policy
 type Covariate = matching.Covariate
 type MatchPair = matching.Pair
 type MatchWeights = matching.Weights
+
+// Local processor commit contracts. A Processor commits the logical request,
+// the concrete attempt, the service result and the perturbation identity as
+// one persistent receipt; same-attempt resends return the first evidence
+// generation, changed content conflicts and a legitimate retry is an
+// independent attempt.
+type Processor = processor.Processor
+type ProcessorReceipt = processor.Receipt
+type ProcessorCommitReceipt = processor.CommitReceipt
+type ProcessorCommand = processor.Command
+type ProcessorRequest = processor.Request
+type ProcessorResult = processor.ServiceResult
+type ProcessorCaller = processor.Caller
+type ProcessorCallFunc = processor.CallFunc
+type ProcessorCallRequest = processor.CallRequest
+type ProcessorLog = processor.Log
+type ProcessorReceiptLog = processor.ReceiptLog
+type ProcessorHooks = processor.Hooks
+type ProcessorFaults = processor.Faults
+type ProcessorConflictError = processor.ConflictError
+
+const ProcessorReceiptFile = processor.ReceiptFileName
 
 const (
 	Latency         PerturbationKind = model.Latency
@@ -113,6 +137,14 @@ func OpenEvidenceStore(path string) (*EvidenceStore, error) {
 	}
 	return &EvidenceStore{s}, nil
 }
+
+// Inner exposes the underlying observe store for internal adapters such as the
+// processor.
+func (s *EvidenceStore) Inner() *observe.Store { return s.store }
+
+// NewEvidenceStoreFrom wraps an existing observe store.
+func NewEvidenceStoreFrom(s *observe.Store) *EvidenceStore { return &EvidenceStore{s} }
+
 func (s *EvidenceStore) Append(e Evidence) (EvidenceReceipt, error) { return s.store.Append(e) }
 func (s *EvidenceStore) Snapshot() EvidenceSnapshot                 { return s.store.Snapshot() }
 func (s *EvidenceStore) SnapshotAt(generation int64) (EvidenceSnapshot, error) {
@@ -122,6 +154,40 @@ func (s *EvidenceStore) ImportV1(r io.Reader, source string) (int, error) {
 	return s.store.ImportV1(r, source)
 }
 func (s *EvidenceStore) Verify() error { return s.store.Verify() }
+
+// NewProcessor creates an in-memory-receipt processor bound to the evidence
+// store. Caller may be nil when every command carries its own Result.
+func NewProcessor(store *EvidenceStore, caller ProcessorCaller, opts ...processor.Option) *Processor {
+	return processor.NewMemory(store.Inner(), caller, opts...)
+}
+
+// OpenProcessor opens a durable processor whose receipt journal is at path
+// and recovers committed receipts into the evidence store.
+func OpenProcessor(path string, store *EvidenceStore, caller ProcessorCaller, opts ...processor.Option) (*Processor, error) {
+	return processor.OpenFile(path, store.Inner(), caller, opts...)
+}
+
+// OpenProcessorDir opens receipts.v1.jsonl inside dir against the supplied
+// evidence store.
+func OpenProcessorDir(dir string, store *EvidenceStore, caller ProcessorCaller, opts ...processor.Option) (*Processor, error) {
+	return processor.OpenDir(dir, store.Inner(), caller, opts...)
+}
+
+// OpenProcessorDirWithEvidence opens dir with both evidence.v2.jsonl and
+// receipts.v1.jsonl.
+func OpenProcessorDirWithEvidence(dir string, caller ProcessorCaller, opts ...processor.Option) (*Processor, error) {
+	return processor.OpenDirWithEvidence(dir, caller, opts...)
+}
+
+// IsProcessorConflict reports whether err is a same-attempt content conflict.
+func IsProcessorConflict(err error) bool { return processor.IsConflict(err) }
+
+// NewHarnessProcessor wires a localnet harness as the service caller for a
+// processor bound to the evidence store. Empty logPath means an in-memory
+// receipt log; otherwise the durable journal is opened and recovered.
+func NewHarnessProcessor(h *localnet.Harness, store *EvidenceStore, logPath string, opts ...processor.Option) (*Processor, error) {
+	return processor.NewHarnessProcessor(h, store.Inner(), logPath, opts...)
+}
 
 func Analyze(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, opts AnalysisOptions) (Attribution, error) {
 	g, err := topology.FromSnapshot(snapshot)
