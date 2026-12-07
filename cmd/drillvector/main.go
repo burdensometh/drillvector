@@ -21,6 +21,7 @@ import (
 	"drillvector/internal/scenario"
 	"drillvector/internal/scheduler"
 	"drillvector/internal/topology"
+	"drillvector/internal/waves"
 )
 
 func main() {
@@ -32,6 +33,8 @@ func main() {
 	switch os.Args[1] {
 	case "demo":
 		err = demo(os.Args[2:])
+	case "wave-demo", "waves-demo", "wave":
+		err = waveDemo(os.Args[2:])
 	case "serve":
 		err = serve(os.Args[2:])
 	case "import-v1":
@@ -47,7 +50,9 @@ func main() {
 		os.Exit(1)
 	}
 }
-func usage() { fmt.Fprintln(os.Stderr, "usage: drillvector <demo|serve|import-v1|verify> [flags]") }
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: drillvector <demo|wave-demo|serve|import-v1|verify> [flags]")
+}
 
 func demo(args []string) error {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
@@ -100,6 +105,7 @@ func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:8097", "listen address")
 	evidence := fs.String("evidence", "var/evidence.v2.jsonl", "evidence journal")
+	waveJournal := fs.String("waves", "var/waves.v2.jsonl", "immutable wave fact journal")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -119,7 +125,12 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	waveBook, err := waves.OpenBook(*waveJournal)
+	if err != nil {
+		return err
+	}
 	server := api.NewServer(catalog, plans, store, replay.NewLedger())
+	server.Waves = waveBook
 	httpServer := &http.Server{Addr: *addr, Handler: server.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
 	log.Printf("DrillVector listening on %s", *addr)
 	return httpServer.ListenAndServe()

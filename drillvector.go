@@ -17,6 +17,7 @@ import (
 	"drillvector/internal/planner"
 	"drillvector/internal/stats"
 	"drillvector/internal/topology"
+	"drillvector/internal/waves"
 )
 
 type Service = model.Service
@@ -52,6 +53,23 @@ type Covariate = matching.Covariate
 type MatchPair = matching.Pair
 type MatchWeights = matching.Weights
 
+// Wave rollout contracts (gradual perturbation across processing units).
+type Wave = waves.Wave
+type WaveFact = waves.Fact
+type WaveFactType = waves.FactType
+type WaveStatus = waves.Status
+type WaveBook = waves.Book
+type WaveBookSnapshot = waves.BookSnapshot
+type WaveReceipt = waves.Receipt
+type WaveAnchor = waves.Anchor
+type WaveSpec = waves.Spec
+type WaveOptions = waves.Options
+type WaveResult = waves.Result
+type WaveReport = waves.Report
+type WaveCounts = waves.Counts
+type WaveLedger = waves.Ledger
+type WaveLedgerRecord = waves.Record
+
 const (
 	Latency         PerturbationKind = model.Latency
 	ErrorRate       PerturbationKind = model.ErrorRate
@@ -66,6 +84,17 @@ const (
 	RequestEvidence EvidenceKind     = model.RequestEvidence
 	FaultEvidence   EvidenceKind     = model.FaultEvidence
 	ClockEvidence   EvidenceKind     = model.ClockEvidence
+
+	WaveDeclared  WaveStatus = waves.StatusDeclared
+	WaveStarted   WaveStatus = waves.StatusStarted
+	WaveCompleted WaveStatus = waves.StatusCompleted
+	WaveAborted   WaveStatus = waves.StatusAborted
+
+	WaveFactDeclared    WaveFactType = waves.FactDeclared
+	WaveFactStarted     WaveFactType = waves.FactStarted
+	WaveFactUnitStarted WaveFactType = waves.FactUnitStarted
+	WaveFactEnded       WaveFactType = waves.FactEnded
+	WaveFactAborted     WaveFactType = waves.FactAborted
 )
 
 func NewTopology(services []Service, edges []Dependency, createdAt int64) (TopologySnapshot, error) {
@@ -133,6 +162,42 @@ func Analyze(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, op
 func IndependentReference(plan Plan, evidence EvidenceSnapshot, pre, post Window) (float64, error) {
 	return attribution.IndependentReference(plan, evidence, pre, post)
 }
+
+// NewWaveBook creates an in-memory immutable wave fact book.
+func NewWaveBook() *WaveBook { return waves.NewBook() }
+
+// OpenWaveBook opens (or creates) a checksummed wave fact JSONL journal.
+func OpenWaveBook(path string) (*WaveBook, error) { return waves.OpenBook(path) }
+
+// NewWaveBookFromSpecs materializes wave specs as an immutable fact book.
+func NewWaveBookFromSpecs(specs []WaveSpec, source string) (*WaveBook, error) {
+	return waves.NewBookFromSpecs(specs, source)
+}
+
+// ResolveWaves reconstructs the ordered wave timeline with actual start/end
+// boundaries and evidence anchors from pinned fact and evidence snapshots.
+func ResolveWaves(book WaveBookSnapshot, evidence EvidenceSnapshot) ([]Wave, error) {
+	return waves.Resolve(book, evidence)
+}
+
+// AnalyzeWaves runs per-wave before/after attribution with the cumulative
+// exposure cohort rules. The report pins both the wave book generation/digest
+// and the evidence generation/digest and carries a deterministic digest.
+func AnalyzeWaves(plan Plan, book WaveBookSnapshot, evidence EvidenceSnapshot, opts WaveOptions) (*WaveReport, error) {
+	return waves.Analyze(plan, book, evidence, opts)
+}
+
+// AnalyzeWavesWithTopology is AnalyzeWaves with a topology revision pin.
+func AnalyzeWavesWithTopology(snapshot TopologySnapshot, plan Plan, book WaveBookSnapshot, evidence EvidenceSnapshot, opts WaveOptions) (*WaveReport, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return (&waves.Engine{Graph: g}).Analyze(plan, book, evidence, opts)
+}
+
+// NewWaveLedger creates an append-only wave report history.
+func NewWaveLedger() *WaveLedger { return waves.NewLedger() }
 
 type ClockMapper struct{ mapper *clock.Mapper }
 

@@ -17,6 +17,7 @@ import (
 	"drillvector/internal/planner"
 	"drillvector/internal/replay"
 	"drillvector/internal/topology"
+	"drillvector/internal/waves"
 )
 
 type Server struct {
@@ -24,6 +25,7 @@ type Server struct {
 	Plans    *planner.Repository
 	Evidence *observe.Store
 	Replays  *replay.Ledger
+	Waves    *waves.Book
 	Logger   *slog.Logger
 	MaxBody  int64
 }
@@ -43,6 +45,9 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/evidence", s.appendEvidence)
 	m.HandleFunc("GET /v1/evidence/snapshot", s.snapshot)
 	m.HandleFunc("POST /v1/plans/{id}/analyze", s.analyze)
+	m.HandleFunc("GET /v1/waves/facts", s.listWaveFacts)
+	m.HandleFunc("POST /v1/waves/facts", s.appendWaveFact)
+	m.HandleFunc("POST /v1/plans/{id}/waves/analyze", s.analyzeWaves)
 	return recoverMiddleware(s.Logger, m)
 }
 
@@ -165,6 +170,111 @@ func (s *Server) analyze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, record)
+}
+
+func (s *Server) listWaveFacts(w http.ResponseWriter, r *http.Request) {
+	if s.Waves == nil {
+		problem(w, http.StatusServiceUnavailable, "wave fact book is not configured")
+		return
+	}
+	generation, _ := strconv.ParseInt(r.URL.Query().Get("generation"), 10, 64)
+	if generation == 0 {
+		writeJSON(w, http.StatusOK, s.Waves.Snapshot())
+		return
+	}
+	snap, err := s.Waves.SnapshotAt(generation)
+	if err != nil {
+		problem(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) appendWaveFact(w http.ResponseWriter, r *http.Request) {
+	if s.Waves == nil {
+		problem(w, http.StatusServiceUnavailable, "wave fact book is not configured")
+		return
+	}
+	var f waves.Fact
+	if err := decodeJSON(w, r, s.MaxBody, &f); err != nil {
+		return
+	}
+	receipt, err := s.Waves.Append(f)
+	if err != nil {
+		problem(w, http.StatusConflict, err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if receipt.Duplicate {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, receipt)
+}
+
+type waveAnalyzeRequest struct {
+	PlanRevision        int64   `json:"plan_revision"`
+	EvidenceGeneration  int64   `json:"evidence_generation"`
+	BookGeneration      int64   `json:"book_generation"`
+	PreDurationNS       int64   `json:"pre_duration_ns"`
+	PostDurationNS      int64   `json:"post_duration_ns"`
+	Confidence          float64 `json:"confidence"`
+	BootstrapIterations int     `json:"bootstrap_iterations"`
+	Seed                int64   `json:"seed"`
+	DeduplicateRetries  bool    `json:"deduplicate_retries"`
+	MinimumPerCohort    int     `json:"minimum_per_cohort"`
+}
+
+func (s *Server) analyzeWaves(w http.ResponseWriter, r *http.Request) {
+	if s.Waves == nil {
+		problem(w, http.StatusServiceUnavailable, "wave fact book is not configured")
+		return
+	}
+	var req waveAnalyzeRequest
+	if err := decodeJSON(w, r, s.MaxBody, &req); err != nil {
+		return
+	}
+	p, ok := s.Plans.Get(r.PathValue("id"), req.PlanRevision)
+	if !ok {
+		problem(w, http.StatusNotFound, "plan revision not found")
+		return
+	}
+	g, ok := s.Catalog.Get(p.TopologyRevision)
+	if !ok {
+		problem(w, http.StatusConflict, "topology revision is unavailable")
+		return
+	}
+	evidenceSnap := s.Evidence.Snapshot()
+	var err error
+	if req.EvidenceGeneration > 0 {
+		evidenceSnap, err = s.Evidence.SnapshotAt(req.EvidenceGeneration)
+		if err != nil {
+			problem(w, http.StatusNotFound, err.Error())
+			return
+		}
+	}
+	bookSnap := s.Waves.Snapshot()
+	if req.BookGeneration > 0 {
+		bookSnap, err = s.Waves.SnapshotAt(req.BookGeneration)
+		if err != nil {
+			problem(w, http.StatusNotFound, err.Error())
+			return
+		}
+	}
+	opts := waves.Options{
+		PreDuration:         req.PreDurationNS,
+		PostDuration:        req.PostDurationNS,
+		Confidence:          req.Confidence,
+		BootstrapIterations: req.BootstrapIterations,
+		Seed:                req.Seed,
+		DeduplicateRetries:  req.DeduplicateRetries,
+		MinimumPerCohort:    req.MinimumPerCohort,
+	}
+	report, err := (&waves.Engine{Graph: g}).Analyze(p, bookSnap, evidenceSnap, opts)
+	if err != nil {
+		problem(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, dst any) error {
