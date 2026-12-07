@@ -70,6 +70,53 @@ type Assignment struct {
 	Bucket  uint64 `json:"bucket"`
 }
 
+// Covariate is the frozen candidate record used to select a one-to-one
+// control for a treatment unit. Only candidates from the same service are
+// eligible.
+type Covariate struct {
+	UnitID    string            `json:"unit_id"`
+	ServiceID string            `json:"service_id"`
+	Zone      string            `json:"zone"`
+	Class     string            `json:"class"`
+	Baseline  float64           `json:"baseline"`
+	Traffic   float64           `json:"traffic"`
+	Labels    map[string]string `json:"labels,omitempty"`
+}
+
+// MatchWeights is the distance metric. A published pairing pins this value
+// together with the covariates it was computed from.
+type MatchWeights struct {
+	Baseline      float64 `json:"baseline"`
+	Traffic       float64 `json:"traffic"`
+	ZoneMismatch  float64 `json:"zone_mismatch"`
+	ClassMismatch float64 `json:"class_mismatch"`
+	LabelMismatch float64 `json:"label_mismatch"`
+}
+
+// Pair is one treatment unit and the single control unit selected for it.
+type Pair struct {
+	Treatment  string             `json:"treatment"`
+	Control    string             `json:"control"`
+	Distance   float64            `json:"distance"`
+	Stratum    string             `json:"stratum"`
+	Components map[string]float64 `json:"components"`
+}
+
+// Pairing is an immutable, published one-to-one assignment. It records the
+// exact distance metric and covariate snapshot used to produce the pairs so
+// that later candidate changes cannot rewrite history.
+type Pairing struct {
+	PlanID           string       `json:"plan_id"`
+	PlanRevision     int64        `json:"plan_revision"`
+	TopologyRevision string       `json:"topology_revision,omitempty"`
+	Weights          MatchWeights `json:"weights"`
+	MaxDistance      float64      `json:"max_distance"`
+	Covariates       []Covariate  `json:"covariates"`
+	Pairs            []Pair       `json:"pairs"`
+	CreatedAt        int64        `json:"created_at"`
+	Digest           string       `json:"digest,omitempty"`
+}
+
 type PlanState string
 
 const (
