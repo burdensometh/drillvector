@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
-	"strings"
 
 	"drillvector/internal/model"
 	"drillvector/internal/planner"
@@ -13,20 +11,90 @@ import (
 	"drillvector/internal/topology"
 )
 
+// Options is the complete analysis input. The legacy fields describe the
+// frozen baseline analysis; Estimator/EstimatorVersion and Strategy/
+// StrategyVersion select versioned, registry-backed methods. When both
+// selectors are empty the engine reproduces the frozen baseline method and
+// the legacy overlap rule exactly. An explicitly named but unknown method or
+// strategy is an error — the engine never falls back to a default
+// implementation for a requested identity.
 type Options struct {
-	PreWindow           model.Window
-	PostWindow          model.Window
-	Confidence          float64
-	BootstrapIterations int
-	Seed                int64
-	ExcludeOverlap      bool
-	DeduplicateRetries  bool
-	MinimumPerCohort    int
+	PreWindow           model.Window `json:"pre_window"`
+	PostWindow          model.Window `json:"post_window"`
+	Confidence          float64      `json:"confidence"`
+	BootstrapIterations int          `json:"bootstrap_iterations"`
+	Seed                int64        `json:"seed"`
+	ExcludeOverlap      bool         `json:"exclude_overlap"`
+	DeduplicateRetries  bool         `json:"deduplicate_retries"`
+	MinimumPerCohort    int          `json:"minimum_per_cohort"`
+
+	// Estimator selects the confidence-interval method ("" => frozen baseline
+	// cluster bootstrap). It may be given as "name@version".
+	Estimator        string `json:"estimator,omitempty"`
+	EstimatorVersion string `json:"estimator_version,omitempty"`
+	// Method/MethodVersion are aliases for Estimator/EstimatorVersion for
+	// callers that name the analysis method directly. Estimator wins when both
+	// are set.
+	Method        string `json:"method,omitempty"`
+	MethodVersion string `json:"method_version,omitempty"`
+	// Strategy selects the contamination / exclusion strategy ("" => the
+	// legacy overlap heuristic when ExcludeOverlap is set, otherwise none).
+	Strategy        string `json:"strategy,omitempty"`
+	StrategyVersion string `json:"strategy_version,omitempty"`
+	// Contamination/ContaminationVersion are aliases for Strategy/
+	// StrategyVersion. Strategy wins when both are set.
+	Contamination        string `json:"contamination,omitempty"`
+	ContaminationVersion string `json:"contamination_version,omitempty"`
+	// Strategy parameters, embedded into the exclusion identity.
+	MinExposureProbability float64 `json:"min_exposure_probability,omitempty"`
+	RejectAnyOverlap       bool    `json:"reject_any_overlap,omitempty"`
+	AllowSamePerturbation  bool    `json:"allow_same_perturbation,omitempty"`
+	RequireEvidence        bool    `json:"require_evidence,omitempty"`
 }
-type Engine struct{ Graph *topology.Graph }
 
-type values struct{ tPre, tPost, cPre, cPost []float64 }
+// estimatorSelector resolves the effective estimator name/version, honoring
+// the Method alias.
+func (o Options) estimatorSelector() (name, version string) {
+	if o.Estimator != "" || o.EstimatorVersion != "" {
+		return o.Estimator, o.EstimatorVersion
+	}
+	return o.Method, o.MethodVersion
+}
 
+// strategySelector resolves the effective contamination strategy
+// name/version, honoring the Contamination alias.
+func (o Options) strategySelector() (name, version string) {
+	if o.Strategy != "" || o.StrategyVersion != "" {
+		return o.Strategy, o.StrategyVersion
+	}
+	return o.Contamination, o.ContaminationVersion
+}
+
+type Engine struct {
+	Graph *topology.Graph
+	// Estimators/Strategies optionally override the built-in catalogs. When
+	// nil the shared default registries are used.
+	Estimators *EstimatorRegistry
+	Strategies *StrategyRegistry
+}
+
+func (e *Engine) estimatorRegistry() *EstimatorRegistry {
+	if e.Estimators != nil {
+		return e.Estimators
+	}
+	return DefaultEstimatorRegistry()
+}
+
+func (e *Engine) strategyRegistry() *StrategyRegistry {
+	if e.Strategies != nil {
+		return e.Strategies
+	}
+	return DefaultStrategyRegistry()
+}
+
+// Analyze runs the analysis described by opts and returns the attributed
+// result. The returned Attribution carries the full AnalysisIdentity and the
+// sample manifest; its Digest is the deterministic content digest.
 func (e *Engine) Analyze(plan model.Plan, snapshot model.EvidenceSnapshot, opts Options) (model.Attribution, error) {
 	if e.Graph == nil {
 		return model.Attribution{}, errors.New("topology is required")
@@ -40,97 +108,121 @@ func (e *Engine) Analyze(plan model.Plan, snapshot model.EvidenceSnapshot, opts 
 	if opts.PreWindow.Overlaps(opts.PostWindow) {
 		return model.Attribution{}, errors.New("pre and post windows overlap")
 	}
-	if opts.Confidence == 0 {
-		opts.Confidence = .95
-	}
-	if opts.BootstrapIterations == 0 {
-		opts.BootstrapIterations = 1000
-	}
-	if opts.MinimumPerCohort == 0 {
-		opts.MinimumPerCohort = 2
-	}
-	assign := planner.AssignmentMap(plan)
-	by := map[string]*values{}
-	excluded := map[string]string{}
-	seenLogical := map[string]bool{}
-	contaminated := e.contaminatedUnits(plan, snapshot)
-	for _, ev := range snapshot.Events {
-		if ev.Kind != model.RequestEvidence || ev.Metric != plan.Metric {
-			continue
-		}
-		a, ok := assign[ev.UnitID]
-		if !ok {
-			excluded[ev.ID] = "unit is not assigned"
-			continue
-		}
-		if contaminated[ev.UnitID] && opts.ExcludeOverlap {
-			excluded[ev.ID] = "unit was exposed to overlapping perturbations"
-			continue
-		}
-		if opts.DeduplicateRetries && ev.LogicalRequest != "" {
-			key := ev.UnitID + "\x00" + ev.LogicalRequest
-			if seenLogical[key] {
-				excluded[ev.ID] = "retry attempt deduplicated"
-				continue
-			}
-			seenLogical[key] = true
-		}
-		v := by[a.Stratum]
-		if v == nil {
-			v = &values{}
-			by[a.Stratum] = v
-		}
-		pre := opts.PreWindow.Contains(ev.EventTime)
-		post := opts.PostWindow.Contains(ev.EventTime)
-		if !pre && !post {
-			continue
-		}
-		switch {
-		case a.Cohort == model.Treatment && pre:
-			v.tPre = append(v.tPre, ev.Value)
-		case a.Cohort == model.Treatment && post:
-			v.tPost = append(v.tPost, ev.Value)
-		case a.Cohort == model.Control && pre:
-			v.cPre = append(v.cPre, ev.Value)
-		case a.Cohort == model.Control && post:
-			v.cPost = append(v.cPost, ev.Value)
-		}
-	}
-	keys := make([]string, 0, len(by))
-	for k := range by {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	clusters := make([]stats.Cluster, 0, len(keys))
-	buckets := make([]model.Bucket, 0, len(keys))
-	for _, k := range keys {
-		v := by[k]
-		b := model.Bucket{Stratum: k, WindowStart: opts.PostWindow.Start, WindowEnd: opts.PostWindow.End, TreatmentN: len(v.tPost), ControlN: len(v.cPost)}
-		if len(v.tPre) < opts.MinimumPerCohort || len(v.tPost) < opts.MinimumPerCohort || len(v.cPre) < opts.MinimumPerCohort || len(v.cPost) < opts.MinimumPerCohort {
-			b.Contaminated = true
-			b.Reason = "insufficient paired observations"
-			buckets = append(buckets, b)
-			continue
-		}
-		b.TreatmentPre, _ = stats.Mean(v.tPre)
-		b.ControlPre, _ = stats.Mean(v.cPre)
-		b.TreatmentSum = sum(v.tPost)
-		b.ControlSum = sum(v.cPost)
-		clusters = append(clusters, stats.Cluster{ID: k, TPre: v.tPre, TPost: v.tPost, CPre: v.cPre, CPost: v.cPost, Weight: float64(len(v.tPost) + len(v.cPost))})
-		buckets = append(buckets, b)
-	}
-	if len(clusters) < 2 {
-		return model.Attribution{}, fmt.Errorf("only %d complete strata; need at least two", len(clusters))
-	}
-	estimate, lower, upper, err := stats.ClusterBootstrap(clusters, opts.BootstrapIterations, opts.Seed, opts.Confidence)
+	cfg, err := resolveConfig(plan, snapshot, opts)
 	if err != nil {
 		return model.Attribution{}, err
 	}
+	est, err := e.estimatorRegistry().Resolve(cfg.Identity.Estimator.Name, cfg.Identity.Estimator.Version)
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	strat, err := e.strategyRegistry().Resolve(cfg.Identity.Exclusions.Contamination.Name, cfg.Identity.Exclusions.Contamination.Version)
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	excludeUnits, err := strat.Run(plan, snapshot, cfg.Identity.Exclusions, e.Graph)
+	if err != nil {
+		return model.Attribution{}, fmt.Errorf("contamination strategy %s: %w", strat.Ref().String(), err)
+	}
+	sample, err := selectSamples(plan, snapshot, cfg.Identity, excludeUnits)
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	interval, err := est.Run(sample.Clusters, cfg.Identity.Confidence, cfg.Identity.BootstrapIterations, cfg.Identity.Seed)
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	exposure, err := e.exposureMapE(plan)
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	a := model.Attribution{
+		PlanID:             plan.ID,
+		PlanRevision:       plan.Revision,
+		TopologyRevision:   plan.TopologyRevision,
+		EvidenceGeneration: snapshot.Generation,
+		Metric:             plan.Metric,
+		Method:             cfg.MethodLabel,
+		MethodVersion:      cfg.Identity.Estimator.Version,
+		Identity:           cfg.Identity,
+		IdentityDigest:     cfg.IdentityDigest,
+		Sample:             sample.Manifest,
+		Interval:           interval,
+		Buckets:            sample.Buckets,
+		Excluded:           sample.Excluded,
+		Exposure:           exposure,
+		CreatedAt:          model.NowUnixNano(),
+	}
+	a.Digest, err = a.ContentDigest()
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	return a, nil
+}
+
+// PreparedSample is the rule-filtered analysis input plus its manifest. It is
+// exposed for revision decomposition and parallel evaluation.
+type PreparedSample struct {
+	Clusters []stats.Cluster
+	Buckets  []model.Bucket
+	Excluded map[string]string
+	Manifest model.SampleManifest
+}
+
+// Prepare resolves the effective identity and applies the exclusion rules,
+// returning the prepared clusters without running an estimator.
+func (e *Engine) Prepare(plan model.Plan, snapshot model.EvidenceSnapshot, opts Options) (*PreparedSample, model.AnalysisIdentity, error) {
+	if e.Graph == nil {
+		return nil, model.AnalysisIdentity{}, errors.New("topology is required")
+	}
+	if plan.TopologyRevision != e.Graph.Revision() {
+		return nil, model.AnalysisIdentity{}, errors.New("plan topology revision mismatch")
+	}
+	if !opts.PreWindow.Valid() || !opts.PostWindow.Valid() {
+		return nil, model.AnalysisIdentity{}, errors.New("pre and post windows are required")
+	}
+	if opts.PreWindow.Overlaps(opts.PostWindow) {
+		return nil, model.AnalysisIdentity{}, errors.New("pre and post windows overlap")
+	}
+	cfg, err := resolveConfig(plan, snapshot, opts)
+	if err != nil {
+		return nil, model.AnalysisIdentity{}, err
+	}
+	strat, err := e.strategyRegistry().Resolve(cfg.Identity.Exclusions.Contamination.Name, cfg.Identity.Exclusions.Contamination.Version)
+	if err != nil {
+		return nil, model.AnalysisIdentity{}, err
+	}
+	excludeUnits, err := strat.Run(plan, snapshot, cfg.Identity.Exclusions, e.Graph)
+	if err != nil {
+		return nil, model.AnalysisIdentity{}, fmt.Errorf("contamination strategy %s: %w", strat.Ref().String(), err)
+	}
+	sample, err := selectSamples(plan, snapshot, cfg.Identity, excludeUnits)
+	if err != nil {
+		return nil, model.AnalysisIdentity{}, err
+	}
+	return sample, cfg.Identity, nil
+}
+
+// Estimate applies the registry estimator named by id to a prepared sample.
+func (e *Engine) Estimate(sample *PreparedSample, id model.AnalysisIdentity) (model.Interval, error) {
+	if sample == nil {
+		return model.Interval{}, errors.New("prepared sample is required")
+	}
+	est, err := e.estimatorRegistry().Resolve(id.Estimator.Name, id.Estimator.Version)
+	if err != nil {
+		return model.Interval{}, err
+	}
+	return est.Run(sample.Clusters, id.Confidence, id.BootstrapIterations, id.Seed)
+}
+
+// exposureMapE recomputes the max-per-service topology exposure across the
+// plan's perturbations, failing closed on graph errors (baseline behavior).
+func (e *Engine) exposureMapE(plan model.Plan) (map[string]float64, error) {
 	exposure := map[string]float64{}
 	for _, p := range plan.Perturbations {
 		x, err := e.Graph.Exposure(p.ServiceID, 1e-9, 500)
 		if err != nil {
-			return model.Attribution{}, err
+			return nil, err
 		}
 		for id, v := range x {
 			if v > exposure[id] {
@@ -138,38 +230,9 @@ func (e *Engine) Analyze(plan model.Plan, snapshot model.EvidenceSnapshot, opts 
 			}
 		}
 	}
-	a := model.Attribution{PlanID: plan.ID, PlanRevision: plan.Revision, TopologyRevision: plan.TopologyRevision, EvidenceGeneration: snapshot.Generation, Metric: plan.Metric, Method: "stratified-difference-in-differences-cluster-bootstrap", Interval: model.Interval{Estimate: estimate, Lower: lower, Upper: upper, Level: opts.Confidence}, Buckets: buckets, Excluded: excluded, Exposure: exposure, CreatedAt: model.NowUnixNano()}
-	a.Digest = ""
-	a.Digest, _ = model.CanonicalDigest(a)
-	return a, nil
+	return exposure, nil
 }
 
-func (e *Engine) contaminatedUnits(plan model.Plan, snapshot model.EvidenceSnapshot) map[string]bool {
-	out := map[string]bool{}
-	for _, ev := range snapshot.Events {
-		if ev.PerturbationID == "" {
-			continue
-		}
-		parts := strings.Split(ev.PerturbationID, ",")
-		if len(parts) > 1 {
-			out[ev.UnitID] = true
-		}
-	}
-	groups := planner.OverlapGroups(plan)
-	if len(groups) == 0 {
-		return out
-	}
-	for _, ev := range snapshot.Events {
-		for _, g := range groups {
-			for _, id := range g {
-				if ev.PerturbationID == id {
-					out[ev.UnitID] = true
-				}
-			}
-		}
-	}
-	return out
-}
 func sum(v []float64) float64 {
 	s := 0.0
 	for _, x := range v {

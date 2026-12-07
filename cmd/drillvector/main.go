@@ -32,6 +32,8 @@ func main() {
 	switch os.Args[1] {
 	case "demo":
 		err = demo(os.Args[2:])
+	case "evaluate":
+		err = evaluate(os.Args[2:])
 	case "serve":
 		err = serve(os.Args[2:])
 	case "import-v1":
@@ -47,7 +49,9 @@ func main() {
 		os.Exit(1)
 	}
 }
-func usage() { fmt.Fprintln(os.Stderr, "usage: drillvector <demo|serve|import-v1|verify> [flags]") }
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: drillvector <demo|evaluate|serve|import-v1|verify> [flags]")
+}
 
 func demo(args []string) error {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)

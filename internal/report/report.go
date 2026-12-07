@@ -9,6 +9,7 @@ import (
 
 	"drillvector/internal/model"
 	"drillvector/internal/replay"
+	"drillvector/internal/revision"
 )
 
 type Severity string
@@ -86,6 +87,19 @@ type RevisionDiff struct {
 	ChangedBuckets     []string `json:"changed_buckets"`
 	NewExclusions      []string `json:"new_exclusions"`
 	ResolvedExclusions []string `json:"resolved_exclusions"`
+
+	// Identity-aware classification: the diff distinguishes a change in the
+	// analyzed sample set (contamination/exclusion rules, windows, evidence
+	// generation) from a change in the estimator (method version, parameters,
+	// seed).
+	FromIdentityDigest string   `json:"from_identity_digest,omitempty"`
+	ToIdentityDigest   string   `json:"to_identity_digest,omitempty"`
+	ScopeEqual         bool     `json:"scope_equal"`
+	SampleSetChanged   bool     `json:"sample_set_changed"`
+	EstimatorChanged   bool     `json:"estimator_changed"`
+	RulesChanged       bool     `json:"rules_changed"`
+	Classification     string   `json:"classification,omitempty"`
+	ChangeKinds        []string `json:"change_kinds,omitempty"`
 }
 
 func Compare(a, b model.Attribution) (RevisionDiff, error) {
@@ -116,6 +130,16 @@ func Compare(a, b model.Attribution) (RevisionDiff, error) {
 	sort.Strings(d.ChangedBuckets)
 	sort.Strings(d.NewExclusions)
 	sort.Strings(d.ResolvedExclusions)
+	if rc, err := revision.Compare(a, b); err == nil {
+		d.FromIdentityDigest = rc.FromIdentityDigest
+		d.ToIdentityDigest = rc.ToIdentityDigest
+		d.ScopeEqual = rc.ScopeEqual
+		d.SampleSetChanged = rc.SampleSetChanged
+		d.EstimatorChanged = rc.EstimatorChanged
+		d.RulesChanged = rc.RulesChanged
+		d.Classification = rc.Classification
+		d.ChangeKinds = rc.ChangeKinds
+	}
 	return d, nil
 }
 

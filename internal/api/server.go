@@ -43,6 +43,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /v1/evidence", s.appendEvidence)
 	m.HandleFunc("GET /v1/evidence/snapshot", s.snapshot)
 	m.HandleFunc("POST /v1/plans/{id}/analyze", s.analyze)
+	m.HandleFunc("GET /v1/plans/{id}/revisions", s.revisions)
+	m.HandleFunc("GET /v1/analysis/methods", s.analysisMethods)
 	return recoverMiddleware(s.Logger, m)
 }
 
@@ -132,6 +134,21 @@ type analyzeRequest struct {
 	Seed                int64   `json:"seed"`
 	ExcludeOverlap      bool    `json:"exclude_overlap"`
 	DeduplicateRetries  bool    `json:"deduplicate_retries"`
+
+	// Identity-bearing selectors and strategy parameters. Empty selectors
+	// reproduce the frozen baseline method/rules; unknown names are rejected.
+	Estimator              string  `json:"estimator"`
+	EstimatorVersion       string  `json:"estimator_version"`
+	Method                 string  `json:"method"`
+	MethodVersion          string  `json:"method_version"`
+	Strategy               string  `json:"strategy"`
+	StrategyVersion        string  `json:"strategy_version"`
+	Contamination          string  `json:"contamination"`
+	ContaminationVersion   string  `json:"contamination_version"`
+	MinExposureProbability float64 `json:"min_exposure_probability"`
+	RejectAnyOverlap       bool    `json:"reject_any_overlap"`
+	AllowSamePerturbation  bool    `json:"allow_same_perturbation"`
+	RequireEvidence        bool    `json:"require_evidence"`
 }
 
 func (s *Server) analyze(w http.ResponseWriter, r *http.Request) {
@@ -158,13 +175,60 @@ func (s *Server) analyze(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	opts := attribution.Options{PreWindow: model.Window{Start: req.PreStart, End: req.PreEnd}, PostWindow: model.Window{Start: req.PostStart, End: req.PostEnd}, Confidence: req.Confidence, BootstrapIterations: req.BootstrapIterations, Seed: req.Seed, ExcludeOverlap: req.ExcludeOverlap, DeduplicateRetries: req.DeduplicateRetries}
+	opts := attribution.Options{
+		PreWindow:              model.Window{Start: req.PreStart, End: req.PreEnd},
+		PostWindow:             model.Window{Start: req.PostStart, End: req.PostEnd},
+		Confidence:             req.Confidence,
+		BootstrapIterations:    req.BootstrapIterations,
+		Seed:                   req.Seed,
+		ExcludeOverlap:         req.ExcludeOverlap,
+		DeduplicateRetries:     req.DeduplicateRetries,
+		Estimator:              req.Estimator,
+		EstimatorVersion:       req.EstimatorVersion,
+		Method:                 req.Method,
+		MethodVersion:          req.MethodVersion,
+		Strategy:               req.Strategy,
+		StrategyVersion:        req.StrategyVersion,
+		Contamination:          req.Contamination,
+		ContaminationVersion:   req.ContaminationVersion,
+		MinExposureProbability: req.MinExposureProbability,
+		RejectAnyOverlap:       req.RejectAnyOverlap,
+		AllowSamePerturbation:  req.AllowSamePerturbation,
+		RequireEvidence:        req.RequireEvidence,
+	}
 	record, err := s.Replays.Recompute(&attribution.Engine{Graph: g}, p, snap, opts, time.Now().UnixNano())
 	if err != nil {
 		problem(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, record)
+}
+
+// revisions returns the identity-addressed revision history for a plan
+// revision (revision query defaults to the latest plan revision).
+func (s *Server) revisions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rev, _ := strconv.ParseInt(r.URL.Query().Get("revision"), 10, 64)
+	if rev == 0 {
+		if p, ok := s.Plans.Get(id, 0); ok {
+			rev = p.Revision
+		}
+	}
+	records := s.Replays.History(id, rev)
+	if records == nil {
+		records = []replay.Record{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"plan_id": id, "plan_revision": rev, "revisions": records})
+}
+
+// analysisMethods advertises the strict versioned catalogs so parallel
+// evaluators can discover valid method/strategy identities before submitting.
+func (s *Server) analysisMethods(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"estimators":      attribution.DefaultEstimatorRegistry().Info(),
+		"strategies":      attribution.DefaultStrategyRegistry().Info(),
+		"identity_fields": []string{"plan_id", "plan_revision", "topology_revision", "evidence_generation", "metric", "windows", "estimator.name", "estimator.version", "confidence", "bootstrap_iterations", "seed", "exclusions"},
+	})
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, dst any) error {

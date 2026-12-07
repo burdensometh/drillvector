@@ -10,11 +10,14 @@ import (
 	"drillvector/internal/attribution"
 	"drillvector/internal/clock"
 	"drillvector/internal/contamination"
+	"drillvector/internal/evaluation"
 	"drillvector/internal/intervals"
 	"drillvector/internal/matching"
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
+	"drillvector/internal/replay"
+	"drillvector/internal/revision"
 	"drillvector/internal/stats"
 	"drillvector/internal/topology"
 )
@@ -40,6 +43,8 @@ type ReplayReceipt = model.ReplayReceipt
 type Unit = planner.Unit
 type Draft = planner.Draft
 type AnalysisOptions = attribution.Options
+type PreparedSample = attribution.PreparedSample
+
 type EvidenceReceipt = observe.Receipt
 type TaggedInterval = intervals.Tagged
 type ClockAnchor = clock.Anchor
@@ -51,6 +56,54 @@ type ContaminationPolicy = contamination.Policy
 type Covariate = matching.Covariate
 type MatchPair = matching.Pair
 type MatchWeights = matching.Weights
+
+// Identity and revision-contract aliases.
+type AnalysisIdentity = model.AnalysisIdentity
+type MethodRef = model.MethodRef
+type ExclusionRules = model.ExclusionRules
+type SampleManifest = model.SampleManifest
+type SampleGroup = model.SampleGroup
+type RevisionComparison = revision.Comparison
+type SampleSetDelta = revision.SampleSetDelta
+type EstimatorDelta = revision.EstimatorDelta
+type FieldChange = revision.FieldChange
+
+// Receipt ledger and method registry aliases.
+type ReplayLedger = replay.Ledger
+type ReplayRecord = replay.Record
+type Estimator = attribution.Estimator
+type EstimatorFunc = attribution.EstimatorFunc
+type EstimatorRegistry = attribution.EstimatorRegistry
+type Strategy = attribution.Strategy
+type StrategyRegistry = attribution.StrategyRegistry
+type UnitExcluder = attribution.UnitExcluder
+
+// Parallel evaluation aliases.
+type EvaluationVariant = evaluation.Variant
+type EvaluationMatrix = evaluation.Matrix
+type EvaluationRunner = evaluation.Runner
+type Decomposition = evaluation.Decomposition
+
+// Method/strategy identity constants.
+const (
+	EstimatorLegacyDiDBootstrap = model.EstimatorLegacyDiDBootstrap
+	EstimatorClusterBootstrap   = model.EstimatorClusterBootstrap
+	EstimatorClusterNormal      = model.EstimatorClusterNormal
+
+	StrategyNone             = model.StrategyNone
+	StrategyLegacyOverlap    = model.StrategyLegacyOverlap
+	StrategyTopologyExposure = model.StrategyTopologyExposure
+	StrategyOverlapPolicy    = model.StrategyOverlapPolicy
+	MethodVersionV1          = model.VersionV1
+	IdentitySchemaVersion    = model.IdentitySchemaVersion
+
+	RevisionIdentical      = revision.ClassIdentical
+	RevisionCoordinates    = revision.ClassCoordinates
+	RevisionExclusionRules = revision.ClassExclusionRules
+	RevisionSampleSet      = revision.ClassSampleSet
+	RevisionEstimator      = revision.ClassEstimator
+	RevisionMixed          = revision.ClassMixed
+)
 
 const (
 	Latency         PerturbationKind = model.Latency
@@ -177,3 +230,84 @@ func DifferenceInDifferences(treatmentPre, treatmentPost, controlPre, controlPos
 }
 func CanonicalDigest(v any) (string, error)       { return model.CanonicalDigest(v) }
 func NormalizeMetric(name string) (string, error) { return model.NormalizeMetric(name) }
+
+// ---- Attribution identity, receipt reuse and revision comparison ----
+
+// ResolveIdentity normalizes opts and returns the complete attribution
+// identity together with its stable digest. The digest is the receipt-reuse
+// key for the (plan, topology, evidence generation) scope.
+func ResolveIdentity(plan Plan, evidence EvidenceSnapshot, opts AnalysisOptions) (AnalysisIdentity, string, error) {
+	return attribution.IdentityOf(plan, evidence, opts)
+}
+
+// IdentityDigest returns the canonical digest of an identity.
+func IdentityDigest(id AnalysisIdentity) (string, error) { return id.Digest() }
+
+// CompareRevisions classifies the difference between two attributions as a
+// sample-set change, an estimator change, or both, with id-level deltas.
+func CompareRevisions(a, b Attribution) (*RevisionComparison, error) {
+	return revision.Compare(a, b)
+}
+
+// NewReplayLedger creates an identity-keyed replay ledger.
+func NewReplayLedger() *ReplayLedger { return replay.NewLedger() }
+
+// ReplayAnalyze runs an analysis through a ledger using a topology snapshot
+// rather than a loaded graph. Identical analysis inputs reuse the receipt;
+// any identity change records a new comparable revision.
+func ReplayAnalyze(ledger *ReplayLedger, snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, opts AnalysisOptions, at int64) (ReplayRecord, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return ReplayRecord{}, err
+	}
+	return ledger.Recompute(&attribution.Engine{Graph: g}, plan, evidence, opts, at)
+}
+
+// AnalyzeWithRegistries runs an analysis with caller-supplied method and
+// strategy catalogs (nil catalogs select the built-in strict registries).
+func AnalyzeWithRegistries(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, opts AnalysisOptions, estimators *EstimatorRegistry, strategies *StrategyRegistry) (Attribution, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return Attribution{}, err
+	}
+	return (&attribution.Engine{Graph: g, Estimators: estimators, Strategies: strategies}).Analyze(plan, evidence, opts)
+}
+
+// DefaultEstimatorRegistry exposes the built-in versioned CI methods.
+func DefaultEstimatorRegistry() *EstimatorRegistry { return attribution.DefaultEstimatorRegistry() }
+
+// DefaultStrategyRegistry exposes the built-in versioned contamination rules.
+func DefaultStrategyRegistry() *StrategyRegistry { return attribution.DefaultStrategyRegistry() }
+
+// EvaluateVariants runs an ordered matrix of analysis variants against one
+// frozen scope through a fresh identity-keyed ledger and compares every
+// variant to the first (baseline) variant. It returns the matrix and the
+// ledger so callers can exercise receipt reuse and revision history.
+func EvaluateVariants(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, variants []EvaluationVariant, parallel bool) (*EvaluationMatrix, *ReplayLedger, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return nil, nil, err
+	}
+	ledger := replay.NewLedger()
+	runner := evaluation.NewRunner(&attribution.Engine{Graph: g}, ledger)
+	var matrix *EvaluationMatrix
+	if parallel {
+		matrix, err = runner.RunParallel(plan, evidence, variants, 0, model.NowUnixNano())
+	} else {
+		matrix, err = runner.Run(plan, evidence, variants, 0, model.NowUnixNano())
+	}
+	if err != nil {
+		return nil, ledger, err
+	}
+	return matrix, ledger, nil
+}
+
+// DecomposeAnalysis splits the point-estimate delta between two option sets
+// into sample-set and estimator components via cross-evaluation.
+func DecomposeAnalysis(snapshot TopologySnapshot, plan Plan, evidence EvidenceSnapshot, from, to AnalysisOptions) (*Decomposition, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return evaluation.Decompose(&attribution.Engine{Graph: g}, plan, evidence, from, to)
+}

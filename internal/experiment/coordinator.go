@@ -47,6 +47,10 @@ type AnalysisRequest struct {
 type mutationReceipt struct {
 	Digest string
 	Audit  Audit
+	// Record retains the exact replay record produced by an Analyze request,
+	// so an idempotent request-id replay returns the original identity receipt
+	// rather than the ledger's latest record for the plan.
+	Record *replay.Record
 }
 
 type Coordinator struct {
@@ -70,7 +74,7 @@ func (c *Coordinator) check() error {
 	return nil
 }
 
-func (c *Coordinator) remember(requestID, digest string, a Audit) (Audit, error) {
+func (c *Coordinator) remember(requestID, digest string, a Audit, rec *replay.Record) (Audit, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.requests[requestID]; ok {
@@ -79,7 +83,7 @@ func (c *Coordinator) remember(requestID, digest string, a Audit) (Audit, error)
 		}
 		return old.Audit, nil
 	}
-	c.requests[requestID] = mutationReceipt{digest, a}
+	c.requests[requestID] = mutationReceipt{digest, a, rec}
 	c.audits = append(c.audits, a)
 	return a, nil
 }
@@ -109,7 +113,7 @@ func (c *Coordinator) Create(requestID string, p model.Plan, at int64) (model.Pl
 	} else {
 		a.ResultDigest, _ = model.CanonicalDigest(created)
 	}
-	a, rememberErr := c.remember(requestID, input, a)
+	a, rememberErr := c.remember(requestID, input, a, nil)
 	if rememberErr != nil {
 		return model.Plan{}, Audit{}, rememberErr
 	}
@@ -157,7 +161,7 @@ func (c *Coordinator) transition(requestID, planID string, from, to model.PlanSt
 		a.PlanRevision = p.Revision
 		a.ResultDigest, _ = model.CanonicalDigest(p)
 	}
-	a, rememberErr := c.remember(requestID, input, a)
+	a, rememberErr := c.remember(requestID, input, a, nil)
 	if rememberErr != nil {
 		return model.Plan{}, Audit{}, rememberErr
 	}
@@ -181,6 +185,9 @@ func (c *Coordinator) Analyze(req AnalysisRequest) (replay.Record, Audit, error)
 	if ok {
 		if old.Digest != input {
 			return replay.Record{}, Audit{}, errors.New("request id conflict")
+		}
+		if old.Record != nil {
+			return *old.Record, old.Audit, nil
 		}
 		rec, found := c.Replays.Latest(old.Audit.PlanID, old.Audit.PlanRevision)
 		if !found {
@@ -211,7 +218,12 @@ func (c *Coordinator) Analyze(req AnalysisRequest) (replay.Record, Audit, error)
 	} else {
 		a.ResultDigest = rec.Result.Digest
 	}
-	a, rememberErr := c.remember(req.RequestID, input, a)
+	var rememberedRecord *replay.Record
+	if err == nil {
+		recCopy := rec
+		rememberedRecord = &recCopy
+	}
+	a, rememberErr := c.remember(req.RequestID, input, a, rememberedRecord)
 	if rememberErr != nil {
 		return replay.Record{}, Audit{}, rememberErr
 	}

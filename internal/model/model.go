@@ -164,18 +164,25 @@ type Interval struct {
 }
 
 type Attribution struct {
-	PlanID             string             `json:"plan_id"`
-	PlanRevision       int64              `json:"plan_revision"`
-	TopologyRevision   string             `json:"topology_revision"`
-	EvidenceGeneration int64              `json:"evidence_generation"`
-	Metric             string             `json:"metric"`
-	Method             string             `json:"method"`
-	Interval           Interval           `json:"interval"`
-	Buckets            []Bucket           `json:"buckets"`
-	Excluded           map[string]string  `json:"excluded"`
-	Exposure           map[string]float64 `json:"exposure"`
-	CreatedAt          int64              `json:"created_at"`
-	Digest             string             `json:"digest"`
+	PlanID             string `json:"plan_id"`
+	PlanRevision       int64  `json:"plan_revision"`
+	TopologyRevision   string `json:"topology_revision"`
+	EvidenceGeneration int64  `json:"evidence_generation"`
+	Metric             string `json:"metric"`
+	Method             string `json:"method"`
+	MethodVersion      string `json:"method_version,omitempty"`
+	// Identity is the complete analysis-input identity (method version,
+	// parameters, seed and exclusion rules among the coordinates).
+	Identity       AnalysisIdentity `json:"identity"`
+	IdentityDigest string           `json:"identity_digest"`
+	// SampleManifest records the exact consumed sample set and its fingerprint.
+	Sample    SampleManifest     `json:"sample_manifest"`
+	Interval  Interval           `json:"interval"`
+	Buckets   []Bucket           `json:"buckets"`
+	Excluded  map[string]string  `json:"excluded"`
+	Exposure  map[string]float64 `json:"exposure"`
+	CreatedAt int64              `json:"created_at"`
+	Digest    string             `json:"digest"`
 }
 
 type ReplayReceipt struct {
@@ -184,10 +191,18 @@ type ReplayReceipt struct {
 	PlanRevision       int64  `json:"plan_revision"`
 	TopologyRevision   string `json:"topology_revision"`
 	EvidenceGeneration int64  `json:"evidence_generation"`
-	AttributionDigest  string `json:"attribution_digest"`
-	PreviousDigest     string `json:"previous_digest,omitempty"`
-	Changed            bool   `json:"changed"`
-	CreatedAt          int64  `json:"created_at"`
+	// IdentityDigest binds the receipt to the complete analysis identity; the
+	// receipt is reusable only when this digest matches exactly.
+	IdentityDigest string `json:"identity_digest,omitempty"`
+	// ScopeDigest identifies the comparable (plan, topology, evidence generation)
+	// revision series the receipt belongs to.
+	ScopeDigest string `json:"scope_digest,omitempty"`
+	// Revision is the 1-based position of this analysis input within its scope.
+	Revision          int    `json:"revision,omitempty"`
+	AttributionDigest string `json:"attribution_digest"`
+	PreviousDigest    string `json:"previous_digest,omitempty"`
+	Changed           bool   `json:"changed"`
+	CreatedAt         int64  `json:"created_at"`
 }
 
 func CanonicalDigest(v any) (string, error) {
