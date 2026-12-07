@@ -162,13 +162,18 @@ func (a *Analyzer) Rank(plan model.Plan, symptoms []Symptom) ([]Hypothesis, erro
 			}
 		}
 	}
+	targets := make([]string, 0, len(plan.Perturbations))
 	for _, p := range plan.Perturbations {
+		targets = append(targets, p.ServiceID)
+	}
+	exposures, err := a.Graph.ExposureBatch(targets, 1e-9, 500)
+	if err != nil {
+		return nil, err
+	}
+	for pi, p := range plan.Perturbations {
 		id := "perturbation-" + p.ID
 		h := &Hypothesis{ID: id, Title: "planned perturbation " + p.ID + " explains exposed services", Services: []string{p.ServiceID}, NextEvidence: "compare event times with the perturbation receipt interval"}
-		exposure, err := a.Graph.Exposure(p.ServiceID, 1e-9, 500)
-		if err != nil {
-			return nil, err
-		}
+		exposure := exposures[pi]
 		for _, s := range symptoms {
 			if exposure[s.ServiceID] > 0 || s.ServiceID == p.ServiceID {
 				h.Score += 1 + exposure[s.ServiceID]

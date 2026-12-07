@@ -51,15 +51,22 @@ func (t *Tracker) Derive(plan model.Plan, snapshot model.EvidenceSnapshot) ([]Ex
 			byUnit[e.UnitID] = append(byUnit[e.UnitID], e)
 		}
 	}
+	// Every unit shares the same perturbation targets, so the fixed points
+	// are solved once as a batch and reused across units; cached per revision
+	// for repeat Derive calls.
+	targets := make([]string, 0, len(plan.Perturbations))
+	for _, p := range plan.Perturbations {
+		targets = append(targets, p.ServiceID)
+	}
+	exposureByTarget, err := t.Graph.ExposureBatch(targets, 1e-9, 500)
+	if err != nil {
+		return nil, err
+	}
 	var out []Exposure
 	for unit, a := range assign {
 		service := strings.SplitN(a.Stratum, "/", 2)[0]
-		for _, p := range plan.Perturbations {
-			probs, err := t.Graph.Exposure(p.ServiceID, 1e-9, 500)
-			if err != nil {
-				return nil, err
-			}
-			prob := probs[service]
+		for pi, p := range plan.Perturbations {
+			prob := exposureByTarget[pi][service]
 			direct := service == p.ServiceID
 			if prob == 0 && !direct {
 				continue

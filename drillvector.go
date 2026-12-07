@@ -85,6 +85,19 @@ func TopologyExposure(snapshot TopologySnapshot, target string) (map[string]floa
 	}
 	return g.Exposure(target, 1e-10, 1000)
 }
+
+// TopologyExposureBatch solves the independent-edge exposure fixed point for
+// several perturbation targets against one frozen topology revision. It
+// shares compiled topology and converged intermediates across targets and
+// calls, supports cyclic graphs, and keeps zero-weight and unreachable
+// services exactly zero. Results are returned in target order.
+func TopologyExposureBatch(snapshot TopologySnapshot, targets []string) ([]map[string]float64, error) {
+	g, err := topology.FromSnapshot(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return g.ExposureBatch(targets, 1e-10, 1000)
+}
 func TopologyPaths(snapshot TopologySnapshot, source, target string, limit int) ([][]string, error) {
 	g, err := topology.FromSnapshot(snapshot)
 	if err != nil {

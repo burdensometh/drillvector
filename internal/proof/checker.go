@@ -91,15 +91,19 @@ func (c *Checker) checkBuckets(r *Result, a model.Attribution, pre, post model.W
 
 func (c *Checker) checkExposure(r *Result, plan model.Plan, a model.Attribution) {
 	expected := map[string]float64{}
+	targets := make([]string, 0, len(plan.Perturbations))
 	for _, p := range plan.Perturbations {
-		x, err := c.Graph.Exposure(p.ServiceID, 1e-12, 2000)
-		if err != nil {
-			appendCheck(r, "EXPOSURE_RECOMPUTE", false, err.Error(), p.ServiceID)
-			continue
-		}
-		for id, v := range x {
-			if v > expected[id] {
-				expected[id] = v
+		targets = append(targets, p.ServiceID)
+	}
+	batch, err := c.Graph.ExposureBatch(targets, 1e-12, 2000)
+	if err != nil {
+		appendCheck(r, "EXPOSURE_RECOMPUTE", false, err.Error(), targets...)
+	} else {
+		for _, x := range batch {
+			for id, v := range x {
+				if v > expected[id] {
+					expected[id] = v
+				}
 			}
 		}
 	}

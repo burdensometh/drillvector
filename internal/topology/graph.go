@@ -3,7 +3,6 @@ package topology
 import (
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"sync"
 
@@ -16,6 +15,9 @@ type Graph struct {
 	services  map[string]model.Service
 	out       map[string][]model.Dependency
 	in        map[string][]model.Dependency
+
+	engineMu    sync.RWMutex
+	engineCache *exposureEngine
 }
 
 func New(services []model.Service, edges []model.Dependency, createdAt int64) (*Graph, error) {
@@ -154,65 +156,6 @@ func (g *Graph) Reachable(start string) ([]string, error) {
 	}
 	sort.Strings(ids)
 	return ids, nil
-}
-
-// Exposure returns the union probability that a request entering each service
-// traverses the target. It iterates to a fixed point and therefore supports
-// cycles without enumerating paths. Independent-edge union is an explicit
-// approximation used by the baseline product.
-func (g *Graph) Exposure(target string, tolerance float64, maxIterations int) (map[string]float64, error) {
-	if _, ok := g.services[target]; !ok {
-		return nil, fmt.Errorf("unknown target %s", target)
-	}
-	if tolerance <= 0 {
-		tolerance = 1e-10
-	}
-	if maxIterations <= 0 {
-		maxIterations = 500
-	}
-	values := map[string]float64{}
-	for id := range g.services {
-		values[id] = 0
-	}
-	values[target] = 1
-	ids := make([]string, 0, len(g.services))
-	for id := range g.services {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for iter := 0; iter < maxIterations; iter++ {
-		delta := 0.0
-		next := make(map[string]float64, len(values))
-		for _, id := range ids {
-			if id == target {
-				next[id] = 1
-				continue
-			}
-			miss := 1.0
-			for _, e := range g.out[id] {
-				// A zero-weight sampled edge still participates here. This legacy
-				// behavior is preserved for the author-side regression variant.
-				p := e.Weight * values[e.To]
-				if p < 0 {
-					p = 0
-				}
-				if p > 1 {
-					p = 1
-				}
-				miss *= 1 - p
-			}
-			next[id] = 1 - miss
-			d := math.Abs(next[id] - values[id])
-			if d > delta {
-				delta = d
-			}
-		}
-		values = next
-		if delta < tolerance {
-			return values, nil
-		}
-	}
-	return values, fmt.Errorf("exposure did not converge after %d iterations", maxIterations)
 }
 
 func (g *Graph) PathContributions(source, target string, limit int) ([][]string, error) {

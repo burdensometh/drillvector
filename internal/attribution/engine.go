@@ -127,11 +127,15 @@ func (e *Engine) Analyze(plan model.Plan, snapshot model.EvidenceSnapshot, opts 
 		return model.Attribution{}, err
 	}
 	exposure := map[string]float64{}
+	targets := make([]string, 0, len(plan.Perturbations))
 	for _, p := range plan.Perturbations {
-		x, err := e.Graph.Exposure(p.ServiceID, 1e-9, 500)
-		if err != nil {
-			return model.Attribution{}, err
-		}
+		targets = append(targets, p.ServiceID)
+	}
+	batch, err := e.Graph.ExposureBatch(targets, 1e-9, 500)
+	if err != nil {
+		return model.Attribution{}, err
+	}
+	for _, x := range batch {
 		for id, v := range x {
 			if v > exposure[id] {
 				exposure[id] = v
