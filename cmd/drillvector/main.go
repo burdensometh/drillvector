@@ -14,6 +14,7 @@ import (
 
 	"drillvector/internal/api"
 	"drillvector/internal/attribution"
+	"drillvector/internal/migration"
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
@@ -24,36 +25,113 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
-	}
-	var err error
-	switch os.Args[1] {
-	case "demo":
-		err = demo(os.Args[2:])
-	case "serve":
-		err = serve(os.Args[2:])
-	case "import-v1":
-		err = importV1(os.Args[2:])
-	case "verify":
-		err = verify(os.Args[2:])
-	default:
-		usage()
-		err = fmt.Errorf("unknown command %q", os.Args[1])
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "drillvector:", err)
-		os.Exit(1)
-	}
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 }
-func usage() { fmt.Fprintln(os.Stderr, "usage: drillvector <demo|serve|import-v1|verify> [flags]") }
 
-func demo(args []string) error {
-	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
-	out := fs.String("out", "", "optional JSON output path")
+// runCLI is the testable command dispatcher. It returns a process exit code.
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usageText)
+		return 2
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "demo":
+		if err := runDemo(rest, stdout); err != nil {
+			return fail(stderr, err)
+		}
+	case "serve":
+		if err := runServe(rest); err != nil {
+			return fail(stderr, err)
+		}
+	case "import-v1":
+		if err := runImportV1(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "migrate-v1", "migrate":
+		if err := runMigrate(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "migration-status", "migrate-status":
+		if err := runMigrationStatus(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "rollback-v1", "rollback":
+		if err := runRollback(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "read-v1":
+		if err := runReadV1(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "export-v1":
+		if err := runExportV1(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "verify":
+		if err := runVerify(rest, stdout, stderr); err != nil {
+			return fail(stderr, err)
+		}
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, usageText)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "drillvector: unknown command %q\n\n%s", cmd, usageText)
+		return 2
+	}
+	return 0
+}
+
+const usageText = `usage: drillvector <command> [flags]
+
+commands:
+  demo               run the deterministic checkout experiment and print a report
+  serve              serve the local experiment HTTP API
+  import-v1          migrate a v1 JSONL stock into a checksummed v2 journal
+                     (batch-pinned, resumable; same flags as migrate-v1)
+  migrate-v1         batch migration with pinned source digest/policy, atomic
+                     watermark, resume, and deterministic logical-request merge
+  migration-status   show batch/watermark state for a migration state dir
+  read-v1            read a legacy v1 JSONL file (jsonl | raw | summary)
+  export-v1          export a v2 journal back to the legacy v1 JSONL shape
+  rollback-v1        verify the pinned original bytes are intact and readable
+  verify             checksum-verify a v2 journal
+`
+
+func fail(stderr io.Writer, err error) int {
+	var ee *exitError
+	if errors.As(err, &ee) {
+		fmt.Fprintf(stderr, "drillvector: %v\n", ee.err)
+		return ee.code
+	}
+	fmt.Fprintf(stderr, "drillvector: %v\n", err)
+	return 1
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "usage: drillvector %s [flags]\n\nflags:\n", name)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func writeJSON(out io.Writer, v any) error {
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func runDemo(args []string, out io.Writer) error {
+	fs := newFlagSet("demo", os.Stderr)
+	outPath := fs.String("out", "", "optional JSON output path")
 	ticks := fs.Int("ticks", 120, "number of one-second ticks")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	start := int64(1_800_000_000) * scenario.Second
@@ -86,21 +164,24 @@ func demo(args []string) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	if *out != "" {
-		if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+	if *outPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(*out, raw, 0o644)
+		return os.WriteFile(*outPath, raw, 0o644)
 	}
-	_, err = os.Stdout.Write(raw)
+	_, err = out.Write(raw)
 	return err
 }
 
-func serve(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+func runServe(args []string) error {
+	fs := newFlagSet("serve", os.Stderr)
 	addr := fs.String("addr", "127.0.0.1:8097", "listen address")
 	evidence := fs.String("evidence", "var/evidence.v2.jsonl", "evidence journal")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	sc, err := scenario.BuildCheckout(time.Now().Add(time.Minute).UnixNano())
@@ -125,37 +206,290 @@ func serve(args []string) error {
 	return httpServer.ListenAndServe()
 }
 
-func importV1(args []string) error {
-	fs := flag.NewFlagSet("import-v1", flag.ContinueOnError)
-	in := fs.String("in", "", "v1 JSONL input")
-	out := fs.String("out", "", "v2 journal output")
-	source := fs.String("source", "legacy-v1", "source identity")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *in == "" || *out == "" {
-		return errors.New("-in and -out are required")
-	}
-	f, err := os.Open(*in)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	store, err := observe.Open(*out)
-	if err != nil {
-		return err
-	}
-	n, err := store.ImportV1(f, *source)
-	if err != nil {
-		return err
-	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"imported": n, "generation": store.Generation(), "journal": *out})
+// migrationFlags collects the shared batch-migration flags.
+type migrationFlags struct {
+	in              *string
+	out             *string
+	state           *string
+	source          *string
+	statusPolicy    *string
+	logicalConflict *string
+	lockSource      *bool
+	dryRun          *bool
 }
 
-func verify(args []string) error {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+func registerMigrationFlags(fs *flag.FlagSet, defaultSource string) migrationFlags {
+	return migrationFlags{
+		in:              fs.String("in", "", "v1 JSONL input file"),
+		out:             fs.String("out", "", "checksummed v2 journal output"),
+		state:           fs.String("state", "", "migration state directory (default: <out>.migration)"),
+		source:          fs.String("source", defaultSource, "source identity stamped on migrated positions"),
+		statusPolicy:    fs.String("status-policy", observe.StatusPolicyLegacy, "v1 status translation policy (legacy-200-499-attribute | strict-2xx-attribute)"),
+		logicalConflict: fs.String("logical-conflict", observe.LogicalConflictMerge, "same logical request resolution (merge | reject)"),
+		lockSource:      fs.Bool("lock-source", true, "chmod the source v1 file to read-only after the watermark publishes"),
+		dryRun:          fs.Bool("dry-run", false, "pin and report the plan without writing journal or state"),
+	}
+}
+
+func (f migrationFlags) config() migration.Config {
+	cfg := migration.DefaultConfig(*f.in, *f.out)
+	if *f.state != "" {
+		cfg.StateDir = *f.state
+	}
+	cfg.Policy = migration.Policy{
+		Version:         migration.FormatVersion,
+		SourceIdentity:  *f.source,
+		StatusPolicy:    *f.statusPolicy,
+		LogicalConflict: *f.logicalConflict,
+		MetricDefault:   "latency_ms",
+		IDScheme:        "v1-line-sha256-8",
+	}
+	cfg.LockSourceAfterDone = *f.lockSource
+	return cfg
+}
+
+func runMigrate(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("migrate-v1", stderr)
+	flags := registerMigrationFlags(fs, "legacy-v1")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *flags.in == "" || *flags.out == "" {
+		return errors.New("-in and -out are required")
+	}
+	cfg := flags.config()
+	if *flags.dryRun {
+		pin, err := migration.FingerprintSource(*flags.in)
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, map[string]any{
+			"dry_run":       true,
+			"source":        pin,
+			"policy":        cfg.Policy,
+			"policy_digest": cfg.Policy.Digest(),
+			"journal":       cfg.JournalPath,
+			"state_dir":     cfg.StateDir,
+		})
+	}
+	res, err := migration.Run(nil, cfg)
+	if err != nil {
+		var lce *observe.LogicalConflictError
+		if errors.As(err, &lce) {
+			// Machine-readable conflict report on stdout; the wrapped error
+			// is printed by the dispatcher and carries exit code 3.
+			_ = writeJSON(stdout, map[string]any{"status": "conflict", "logical_conflict": lce})
+			return &exitError{code: 3, err: err}
+		}
+		return err
+	}
+	if len(res.Merged) > 0 {
+		fmt.Fprintf(stderr, "migration: %d logical-request overlap(s) resolved by deterministic merge; see watermark.merges\n", len(res.Merged))
+	}
+	return writeJSON(stdout, res)
+}
+
+// exitError carries a non-1 process exit code for expected control-flow
+// outcomes such as a policy conflict.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
+
+func runImportV1(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("import-v1", stderr)
+	flags := registerMigrationFlags(fs, "legacy-v1")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *flags.in == "" || *flags.out == "" {
+		return errors.New("-in and -out are required")
+	}
+	cfg := flags.config()
+	res, err := migration.Run(nil, cfg)
+	if err != nil {
+		return err
+	}
+	// Keep the historical import-v1 response keys and add batch diagnostics.
+	payload := map[string]any{
+		"command":            "import-v1",
+		"imported":           res.Source.Records,
+		"processed":          res.Source.Records,
+		"appended":           res.Appended,
+		"already_confirmed":  res.AlreadyConfirmed,
+		"duplicate_receipts": res.DuplicateReceipts,
+		"resumed":            res.Resumed,
+		"status":             res.Status,
+		"batch_id":           res.BatchID,
+		"state_dir":          res.StateDir,
+		"generation":         res.Journal.Generation,
+		"journal":            *flags.out,
+	}
+	if res.Watermark != nil {
+		payload["watermark"] = res.Watermark
+	}
+	if len(res.Merged) > 0 {
+		payload["merged"] = res.Merged
+	}
+	return writeJSON(stdout, payload)
+}
+
+func runMigrationStatus(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("migration-status", stderr)
+	state := fs.String("state", "", "migration state directory")
+	journal := fs.String("journal", "", "v2 journal (used to derive <journal>.migration)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	dir := *state
+	if dir == "" {
+		if *journal == "" {
+			return errors.New("-state or -journal is required")
+		}
+		dir = migration.DefaultStateDir(*journal)
+	}
+	report, err := migration.LoadStatus(dir)
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, report)
+}
+
+func runRollback(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("rollback-v1", stderr)
+	in := fs.String("in", "", "original v1 JSONL file")
+	state := fs.String("state", "", "migration state directory")
+	journal := fs.String("journal", "", "v2 journal (used to derive state directory)")
+	copyTo := fs.String("copy-to", "", "optional path to receive a byte-identical copy of the original")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	receipt, err := migration.VerifyRollback(migration.RollbackConfig{
+		SourcePath:  *in,
+		StateDir:    *state,
+		JournalPath: *journal,
+		CopyTo:      *copyTo,
+	})
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, receipt)
+}
+
+func runReadV1(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("read-v1", stderr)
+	in := fs.String("in", "", "v1 JSONL input file")
+	format := fs.String("format", "jsonl", "output format: jsonl | raw | summary")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *in == "" {
+		return errors.New("-in is required")
+	}
+	switch *format {
+	case "summary":
+		pin, err := migration.FingerprintSource(*in)
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, pin)
+	case "raw":
+		f, err := os.Open(*in)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(stdout, f)
+		return err
+	case "jsonl":
+		f, err := os.Open(*in)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		enc := json.NewEncoder(stdout)
+		_, err = observe.ScanV1(f, func(_ uint64, _ []byte, rec observe.V1Record) error {
+			return enc.Encode(rec)
+		})
+		return err
+	default:
+		return fmt.Errorf("unknown -format %q (jsonl|raw|summary)", *format)
+	}
+}
+
+func runExportV1(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("export-v1", stderr)
+	journal := fs.String("journal", "", "v2 journal")
+	out := fs.String("out", "", "v1 output file (default: stdout)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *journal == "" {
+		return errors.New("-journal is required")
+	}
+	store, err := observe.Open(*journal)
+	if err != nil {
+		return err
+	}
+	snap := store.Snapshot()
+	requestCount := 0
+	for _, e := range snap.Events {
+		if e.Kind == model.RequestEvidence {
+			requestCount++
+		}
+	}
+	if *out == "" {
+		return observe.ExportV1(stdout, snap.Events)
+	}
+	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(*out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := observe.ExportV1(f, snap.Events); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return writeJSON(stdout, map[string]any{"exported": requestCount, "out": *out, "journal": *journal})
+}
+
+func runVerify(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("verify", stderr)
 	journal := fs.String("journal", "", "v2 journal")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 	if *journal == "" {
@@ -169,7 +503,5 @@ func verify(args []string) error {
 		return err
 	}
 	snap := store.Snapshot()
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "ok", "generation": snap.Generation, "count": snap.Count, "digest": snap.Digest})
+	return writeJSON(stdout, map[string]any{"status": "ok", "generation": snap.Generation, "count": snap.Count, "digest": snap.Digest})
 }
-
-var _ io.Reader

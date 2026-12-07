@@ -96,6 +96,14 @@ func (s *Store) ReadManifest() (Manifest, error) {
 	return m, nil
 }
 
+// AtomicWriteFile durably publishes data at path via a temp file in the same
+// directory, fsync, atomic rename and directory fsync. Callers use it for
+// batch manifests and completion watermarks so an interrupted process can never
+// observe a half-written control record.
+func AtomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	return atomicWrite(path, data, mode)
+}
+
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

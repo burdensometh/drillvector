@@ -3,8 +3,6 @@ package observe
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,7 +82,7 @@ func Open(path string) (*Store, error) {
 		if err := verifyEnvelope(env); err != nil {
 			return nil, fmt.Errorf("line %d: %w", line, err)
 		}
-		if _, err := s.appendLocked(env.Evidence, false); err != nil {
+		if _, _, err := s.appendLocked(env.Evidence, false, ""); err != nil {
 			return nil, fmt.Errorf("line %d: %w", line, err)
 		}
 	}
@@ -129,42 +127,93 @@ func positionKey(source string, seq uint64) string {
 func (s *Store) Append(e model.Evidence) (Receipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.appendLocked(e, true)
+	r, _, err := s.appendLocked(e, true, "")
+	return r, err
 }
 
-func (s *Store) appendLocked(e model.Evidence, persist bool) (Receipt, error) {
+// AppendBackfill appends a v1 backfill record under the same sealed-ledger
+// rules as Append, while resolving collisions with live v2 writes that share
+// the same LogicalRequest but occupy a different source position namespace.
+//
+//   - LogicalConflictMerge appends the backfill at its own (source,sequence)
+//     position and returns the ordered logical-request sibling set.
+//   - LogicalConflictReject writes nothing and returns *LogicalConflictError
+//     carrying the overlapping evidence.
+//
+// The logical check and the append happen under the store write lock, so an
+// in-process concurrent writer cannot slip between detection and persistence.
+func (s *Store) AppendBackfill(e model.Evidence, logicalPolicy string) (Receipt, []model.Evidence, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appendLocked(e, true, logicalPolicy)
+}
+
+func (s *Store) appendLocked(e model.Evidence, persist bool, logicalPolicy string) (Receipt, []model.Evidence, error) {
 	if err := model.ValidateEvidence(e); err != nil {
-		return Receipt{}, err
+		return Receipt{}, nil, err
 	}
 	d, err := evidenceDigest(e)
 	if err != nil {
-		return Receipt{}, err
+		return Receipt{}, nil, err
 	}
 	key := positionKey(e.Source, e.Sequence)
 	if p, ok := s.positions[key]; ok {
 		if p.Digest != d {
-			return Receipt{}, conflictError{e.Source, e.Sequence}
+			return Receipt{}, nil, conflictError{e.Source, e.Sequence}
 		}
-		return Receipt{ID: p.ID, Source: e.Source, Sequence: e.Sequence, Generation: p.Generation, Digest: p.Digest, Duplicate: true}, nil
+		return Receipt{ID: p.ID, Source: e.Source, Sequence: e.Sequence, Generation: p.Generation, Digest: p.Digest, Duplicate: true}, nil, nil
 	}
 	if idx, ok := s.byID[e.ID]; ok {
 		priorD, _ := evidenceDigest(s.events[idx])
 		if priorD != d {
-			return Receipt{}, fmt.Errorf("evidence id %s conflicts", e.ID)
+			return Receipt{}, nil, fmt.Errorf("evidence id %s conflicts", e.ID)
 		}
 		p := s.positions[positionKey(s.events[idx].Source, s.events[idx].Sequence)]
-		return Receipt{ID: e.ID, Source: e.Source, Sequence: e.Sequence, Generation: p.Generation, Digest: d, Duplicate: true}, nil
+		return Receipt{ID: e.ID, Source: e.Source, Sequence: e.Sequence, Generation: p.Generation, Digest: d, Duplicate: true}, nil, nil
+	}
+	var logicalMembers []model.Evidence
+	if e.LogicalRequest != "" && logicalPolicy != "" {
+		switch logicalPolicy {
+		case LogicalConflictMerge, LogicalConflictReject:
+		default:
+			return Receipt{}, nil, fmt.Errorf("unknown logical conflict policy %q", logicalPolicy)
+		}
+		for _, ex := range s.events {
+			if ex.LogicalRequest == e.LogicalRequest && ex.Source != e.Source {
+				logicalMembers = append(logicalMembers, ex)
+			}
+		}
+		if len(logicalMembers) > 0 && logicalPolicy == LogicalConflictReject {
+			return Receipt{}, nil, &LogicalConflictError{
+				LogicalRequest: e.LogicalRequest,
+				Incoming:       e,
+				Existing:       append([]model.Evidence(nil), logicalMembers...),
+			}
+		}
 	}
 	if persist && s.path != "" {
 		if err := appendFile(s.path, e); err != nil {
-			return Receipt{}, err
+			return Receipt{}, nil, err
 		}
 	}
 	s.generation++
 	s.events = append(s.events, e)
 	s.byID[e.ID] = len(s.events) - 1
 	s.positions[key] = position{e.ID, d, s.generation}
-	return Receipt{ID: e.ID, Source: e.Source, Sequence: e.Sequence, Generation: s.generation, Digest: d}, nil
+	return Receipt{ID: e.ID, Source: e.Source, Sequence: e.Sequence, Generation: s.generation, Digest: d}, append(logicalMembers, e), nil
+}
+
+// PositionReceipt returns the sealed receipt for a (source,sequence) position,
+// used by resuming migrations to identify the confirmed prefix without
+// re-appending confirmed evidence.
+func (s *Store) PositionReceipt(source string, sequence uint64) (Receipt, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.positions[positionKey(source, sequence)]
+	if !ok {
+		return Receipt{}, false
+	}
+	return Receipt{ID: p.ID, Source: source, Sequence: sequence, Generation: p.Generation, Digest: p.Digest}, true
 }
 
 func appendFile(path string, e model.Evidence) error {
@@ -229,6 +278,9 @@ func sortEvidence(events []model.Evidence) {
 func (s *Store) Generation() int64 { s.mu.RLock(); defer s.mu.RUnlock(); return s.generation }
 func (s *Store) Count() int        { s.mu.RLock(); defer s.mu.RUnlock(); return len(s.events) }
 
+// Path returns the durable journal path the store appends to ("" for memory).
+func (s *Store) Path() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.path }
+
 func (s *Store) ByWindow(w model.Window) []model.Evidence {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -275,45 +327,14 @@ func (s *Store) Verify() error {
 }
 
 // ImportV1 accepts the frozen legacy shape. v1 used timestamp_ms, latency_ms,
-// status and a string request id; it did not have explicit attempts.
+// status and a string request id; it did not have explicit attempts. The
+// deterministic translation is shared with the batch migration engine so a
+// one-shot import and a resumed batch produce byte-identical evidence.
 func (s *Store) ImportV1(r io.Reader, source string) (int, error) {
-	type old struct {
-		TimestampMS int64   `json:"timestamp_ms"`
-		Service     string  `json:"service"`
-		Unit        string  `json:"unit"`
-		Request     string  `json:"request"`
-		LatencyMS   float64 `json:"latency_ms"`
-		Status      int     `json:"status"`
-		Metric      string  `json:"metric"`
-	}
-	scan := bufio.NewScanner(r)
-	count := 0
-	seq := uint64(0)
-	for scan.Scan() {
-		raw := strings.TrimSpace(scan.Text())
-		if raw == "" {
-			continue
-		}
-		var v old
-		if err := json.Unmarshal([]byte(raw), &v); err != nil {
-			return count, fmt.Errorf("v1 line %d: %w", count+1, err)
-		}
-		seq++
-		metric := v.Metric
-		if metric == "" {
-			metric = "latency_ms"
-		}
-		idRaw := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", source, seq, v.Request)))
-		e := model.Evidence{ID: "v1-" + hex.EncodeToString(idRaw[:8]), Source: source, Sequence: seq, ObservedAt: v.TimestampMS * 1_000_000, EventTime: v.TimestampMS * 1_000_000, Kind: model.RequestEvidence, ServiceID: v.Service, UnitID: v.Unit, LogicalRequest: v.Request, Attempt: 1, Metric: metric, Value: v.LatencyMS, Success: v.Status >= 200 && v.Status < 500, Attributes: map[string]string{"legacy": "v1", "status": strconv.Itoa(v.Status)}}
-		if _, err := s.Append(e); err != nil {
-			return count, err
-		}
-		count++
-	}
-	if err := scan.Err(); err != nil {
-		return count, err
-	}
-	return count, nil
+	return ScanV1(r, func(seq uint64, _ []byte, v V1Record) error {
+		_, err := s.Append(MapV1Evidence(v, source, seq))
+		return err
+	})
 }
 
 func ExportV1(w io.Writer, events []model.Evidence) error {
@@ -325,6 +346,13 @@ func ExportV1(w io.Writer, events []model.Evidence) error {
 		status := 200
 		if !e.Success {
 			status = 503
+		}
+		// Migrated v1 rows carry the original numeric status as an attribute;
+		// preserve it so the old read entry stays faithful during transition.
+		if raw, ok := e.Attributes["status"]; ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+				status = n
+			}
 		}
 		v := struct {
 			TimestampMS int64   `json:"timestamp_ms"`

@@ -5,6 +5,7 @@
 package drillvector
 
 import (
+	"context"
 	"io"
 
 	"drillvector/internal/attribution"
@@ -12,6 +13,7 @@ import (
 	"drillvector/internal/contamination"
 	"drillvector/internal/intervals"
 	"drillvector/internal/matching"
+	"drillvector/internal/migration"
 	"drillvector/internal/model"
 	"drillvector/internal/observe"
 	"drillvector/internal/planner"
@@ -177,3 +179,62 @@ func DifferenceInDifferences(treatmentPre, treatmentPost, controlPre, controlPos
 }
 func CanonicalDigest(v any) (string, error)       { return model.CanonicalDigest(v) }
 func NormalizeMetric(name string) (string, error) { return model.NormalizeMetric(name) }
+
+// ---- v1 -> checksummed v2 batch migration ----
+
+type MigrationConfig = migration.Config
+type MigrationPolicy = migration.Policy
+type MigrationResult = migration.Result
+type MigrationBatch = migration.BatchState
+type MigrationWatermark = migration.Watermark
+type MigrationSourcePin = migration.SourcePin
+type MigrationStatusReport = migration.StatusReport
+type MigrationRollbackConfig = migration.RollbackConfig
+type MigrationRollbackReceipt = migration.RollbackReceipt
+type MigrationMergeRecord = migration.MergeRecord
+type MigrationHooks = migration.Hooks
+
+const (
+	MigrationConflictMerge   = observe.LogicalConflictMerge
+	MigrationConflictReject  = observe.LogicalConflictReject
+	MigrationStatusCompleted = migration.StateCompleted
+)
+
+// DefaultMigrationConfig returns the production migration defaults for a
+// v1 source and v2 journal, including the read-only source lock.
+func DefaultMigrationConfig(sourcePath, journalPath string) MigrationConfig {
+	return migration.DefaultConfig(sourcePath, journalPath)
+}
+
+// MigrateV1 runs or resumes a pinned batch migration. It is safe to call
+// repeatedly: a completed batch is verified and returned as-is.
+func MigrateV1(cfg MigrationConfig) (*MigrationResult, error) {
+	return migration.Run(context.Background(), cfg)
+}
+
+// MigrateV1Context is the context-aware form of MigrateV1.
+func MigrateV1Context(ctx context.Context, cfg MigrationConfig) (*MigrationResult, error) {
+	return migration.Run(ctx, cfg)
+}
+
+// MigrationState reports batch/watermark state for a state directory.
+func MigrationState(stateDir string) (MigrationStatusReport, error) {
+	return migration.LoadStatus(stateDir)
+}
+
+// VerifyMigrationRollback proves the pinned original v1 bytes are intact and
+// readable (and optionally copies them to a rollback target).
+func VerifyMigrationRollback(cfg MigrationRollbackConfig) (*MigrationRollbackReceipt, error) {
+	return migration.VerifyRollback(cfg)
+}
+
+// FingerprintV1Source hashes and counts a legacy v1 file.
+func FingerprintV1Source(path string) (MigrationSourcePin, error) {
+	return migration.FingerprintSource(path)
+}
+
+// BuildMigrationMergeGroups returns the deterministic logical-request merge
+// reconciliation for a ledger snapshot.
+func BuildMigrationMergeGroups(events []Evidence, backfillSource string) []MigrationMergeRecord {
+	return migration.BuildMergeRecords(events, backfillSource)
+}
